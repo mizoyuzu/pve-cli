@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/zalando/go-keyring"
+	"gopkg.in/yaml.v3"
 
 	"github.com/ciroiriarte/pve-cli/internal/config"
 )
@@ -1018,6 +1020,70 @@ func TestConfigHeaderListToleratesMalformedAndReservedKeys(t *testing.T) {
 	}
 	if !strings.Contains(withValues, "Bad Name: malformed-value") || !strings.Contains(withValues, "authorization: sensitive-value") {
 		t.Errorf("--show-values output missing malformed/reserved entries: %q", withValues)
+	}
+}
+
+func TestConfigHeaderListStructuredOutput(t *testing.T) {
+	withTempConfig(t)
+	if err := config.Save(config.DefaultPath(), &config.File{
+		CurrentContext: "home",
+		Contexts:       map[string]config.Context{"home": {Profile: "home"}},
+		Profiles: map[string]config.Profile{
+			"home": {Provider: "pve", Server: "https://home:8006", Headers: config.Headers{
+				"x-zebra": "zebra-secret", "x-alpha": "alpha-secret",
+			}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	decode := func(format, raw string) []map[string]any {
+		t.Helper()
+		var got []map[string]any
+		var err error
+		switch format {
+		case "json":
+			err = json.Unmarshal([]byte(raw), &got)
+		case "yaml":
+			err = yaml.Unmarshal([]byte(raw), &got)
+		default:
+			t.Fatalf("unsupported test format %q", format)
+		}
+		if err != nil {
+			t.Fatalf("decode %s header list %q: %v", format, raw, err)
+		}
+		return got
+	}
+
+	for _, format := range []string{"json", "yaml"} {
+		t.Run(format, func(t *testing.T) {
+			out, err := runCLI(t, "config", "header", "list", "--format", format)
+			if err != nil {
+				t.Fatalf("list with %s: %v", format, err)
+			}
+			got := decode(format, out)
+			if len(got) != 2 || got[0]["name"] != "X-Alpha" || got[1]["name"] != "X-Zebra" {
+				t.Fatalf("%s header list = %#v, want sorted header-name objects", format, got)
+			}
+			for _, entry := range got {
+				if len(entry) != 1 {
+					t.Errorf("default %s entry exposes extra fields: %#v", format, entry)
+				}
+				if _, exists := entry["value"]; exists {
+					t.Errorf("default %s output exposed a header value: %#v", format, entry)
+				}
+			}
+
+			out, err = runCLI(t, "config", "header", "list", "--show-values", "--format", format)
+			if err != nil {
+				t.Fatalf("list with values in %s: %v", format, err)
+			}
+			got = decode(format, out)
+			if len(got) != 2 || got[0]["name"] != "X-Alpha" || got[0]["value"] != "alpha-secret" ||
+				got[1]["name"] != "X-Zebra" || got[1]["value"] != "zebra-secret" {
+				t.Errorf("%s header list with values = %#v, want sorted names and values", format, got)
+			}
+		})
 	}
 }
 

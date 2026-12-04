@@ -3,7 +3,6 @@
 package cli
 
 import (
-	"errors"
 	"fmt"
 	"os"
 	"os/user"
@@ -16,37 +15,10 @@ import (
 
 func loginCredentialSystemLockRoot(current *user.User) (string, error) {
 	if runtime.GOOS == "linux" {
-		if _, err := strconv.ParseUint(current.Uid, 10, 64); err != nil {
-			return "", fmt.Errorf("invalid numeric user ID for /run/user lock directory")
-		}
-		runtimeDir := filepath.Join("/run/user", current.Uid)
-		info, err := os.Lstat(runtimeDir)
-		switch {
-		case err == nil:
-			if err := verifyUnixDirectoryPath(runtimeDir); err != nil {
-				return "", fmt.Errorf("system runtime directory %q is unsafe: %w", runtimeDir, err)
-			}
-			for _, systemDir := range []string{"/run", "/run/user"} {
-				if err := verifyUnixSystemDirectory(systemDir); err != nil {
-					return "", fmt.Errorf("system runtime parent %q is unsafe: %w", systemDir, err)
-				}
-			}
-			if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-				return "", fmt.Errorf("system runtime directory %q is not a real directory", runtimeDir)
-			}
-			if err := verifyLoginLockDirectoryOwner(runtimeDir, info, current.Uid); err != nil {
-				return "", fmt.Errorf("system runtime directory %q has an unexpected owner: %w", runtimeDir, err)
-			}
-			if info.Mode().Perm()&0o077 != 0 {
-				return "", fmt.Errorf("system runtime directory %q is accessible to other users", runtimeDir)
-			}
-			return runtimeDir, nil
-		case errors.Is(err, os.ErrNotExist):
-			// Minimal containers and non-login services may not have a runtime
-			// directory. Use the verified, fixed system temp root below.
-		default:
-			return "", fmt.Errorf("inspect system runtime directory %q: %w", runtimeDir, err)
-		}
+		// Always use the same verified root. /run/user/<uid> can appear or
+		// disappear during a session, which could split concurrent lock holders
+		// across different files.
+		return linuxLoginCredentialSystemLockRoot(current, filepath.Join("/run/user", current.Uid))
 	}
 
 	tempDir := "/tmp"
@@ -58,6 +30,18 @@ func loginCredentialSystemLockRoot(current *user.User) (string, error) {
 		return "", fmt.Errorf("fixed system temp directory %q is unsafe or unavailable (%w); repair it rather than using TMPDIR or a config/home directory", tempDir, err)
 	}
 	return tempDir, nil
+}
+
+func linuxLoginCredentialSystemLockRoot(current *user.User, _ string) (string, error) {
+	if _, err := strconv.ParseUint(current.Uid, 10, 64); err != nil {
+		return "", fmt.Errorf("invalid numeric user ID for system login lock directory")
+	}
+	// The runtime directory candidate is intentionally ignored. Keeping it as an
+	// argument makes the invariant testable with a simulated per-user runtime dir.
+	if err := verifyUnixSharedTempDirectory("/tmp"); err != nil {
+		return "", fmt.Errorf("fixed system temp directory %q is unsafe or unavailable (%w); repair it rather than using TMPDIR or a config/home directory", "/tmp", err)
+	}
+	return "/tmp", nil
 }
 
 func verifyUnixDirectoryPath(path string) error {
@@ -81,23 +65,6 @@ func verifyUnixDirectoryPath(path string) error {
 		if !info.IsDir() {
 			return fmt.Errorf("%q is not a directory", current)
 		}
-	}
-	return nil
-}
-
-func verifyUnixSystemDirectory(path string) error {
-	if err := verifyUnixDirectoryPath(path); err != nil {
-		return err
-	}
-	info, err := os.Lstat(path)
-	if err != nil {
-		return err
-	}
-	if err := verifyLoginLockDirectoryOwner(path, info, "0"); err != nil {
-		return err
-	}
-	if info.Mode().Perm()&0o022 != 0 {
-		return fmt.Errorf("directory is writable by group or other users")
 	}
 	return nil
 }
@@ -137,4 +104,8 @@ func verifyLoginLockDirectoryOwner(_ string, info os.FileInfo, userID string) er
 
 func secureLoginLockDirectory(path, _ string) error {
 	return os.Chmod(path, 0o700)
+}
+
+func createLoginLockDirectory(path, _ string) error {
+	return os.Mkdir(path, 0o700)
 }

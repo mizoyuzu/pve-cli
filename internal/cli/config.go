@@ -20,6 +20,7 @@ import (
 
 	"github.com/ciroiriarte/pve-cli/internal/auth"
 	"github.com/ciroiriarte/pve-cli/internal/config"
+	"github.com/ciroiriarte/pve-cli/internal/output"
 	"github.com/ciroiriarte/pve-cli/internal/protocol"
 	"github.com/ciroiriarte/pve-cli/internal/provider"
 	"github.com/ciroiriarte/pve-cli/internal/transport"
@@ -125,9 +126,14 @@ func newConfigHeaderCmd(a *app) *cobra.Command {
 				return err
 			}
 			type headerEntry struct {
-				name, raw, value string
+				Name  string  `json:"name" yaml:"name"`
+				Value *string `json:"value,omitempty" yaml:"value,omitempty"`
 			}
-			entries := make([]headerEntry, 0, len(profile.Headers))
+			type sortableHeaderEntry struct {
+				entry   headerEntry
+				rawName string
+			}
+			entries := make([]sortableHeaderEntry, 0, len(profile.Headers))
 			for raw, value := range profile.Headers {
 				name := raw
 				if canonical, err := config.CanonicalHeaderName(raw, ""); err == nil {
@@ -135,22 +141,39 @@ func newConfigHeaderCmd(a *app) *cobra.Command {
 						name = canonical
 					}
 				}
-				entries = append(entries, headerEntry{name: name, raw: raw, value: value})
+				entry := headerEntry{Name: name}
+				if showValues {
+					entry.Value = &value
+				}
+				entries = append(entries, sortableHeaderEntry{entry: entry, rawName: raw})
 			}
 			sort.Slice(entries, func(i, j int) bool {
-				if entries[i].name == entries[j].name {
-					return entries[i].raw < entries[j].raw
+				if entries[i].entry.Name == entries[j].entry.Name {
+					return entries[i].rawName < entries[j].rawName
 				}
-				return entries[i].name < entries[j].name
+				return entries[i].entry.Name < entries[j].entry.Name
 			})
-			for _, entry := range entries {
+			structured := make([]headerEntry, 0, len(entries))
+			rows := make([][]string, 0, len(entries))
+			for _, item := range entries {
+				entry := item.entry
+				structured = append(structured, entry)
+				display := entry.Name
 				if showValues {
-					fmt.Fprintf(os.Stdout, "%s: %s\n", entry.name, entry.value)
-				} else {
-					fmt.Fprintln(os.Stdout, entry.name)
+					display = fmt.Sprintf("%s: %s", entry.Name, *entry.Value)
 				}
+				rows = append(rows, []string{display})
 			}
-			return nil
+			t := output.Tabular{Columns: []string{"header"}, Rows: rows, Raw: structured}
+			opts, err := a.outputOptions()
+			if err != nil {
+				return err
+			}
+			// The legacy human output is one header per line with no heading.
+			if opts.Format == output.Table {
+				opts.NoHeaders = true
+			}
+			return output.Render(os.Stdout, t, opts)
 		},
 	}
 	listCmd.Flags().BoolVar(&showValues, "show-values", false, "include persisted header values in the output")

@@ -3,11 +3,14 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -59,6 +62,39 @@ func verifyLoginLockDirectoryOwner(path string, _ os.FileInfo, userID string) er
 	}
 	if owner == nil || !strings.EqualFold(owner.String(), userID) {
 		return fmt.Errorf("directory is owned by a different OS user")
+	}
+	return nil
+}
+
+func createLoginLockDirectory(path, userID string) error {
+	// Set both the owner and a protected, inheritable DACL in the atomic
+	// CreateDirectory call. Creating first with the token's default owner can
+	// publish a directory that the subsequent owner check rejects.
+	sd, err := windows.SecurityDescriptorFromString(fmt.Sprintf("O:%sD:P(A;OICI;FA;;;%s)", userID, userID))
+	if err != nil {
+		return err
+	}
+	absoluteSD, err := sd.ToAbsolute()
+	if err != nil {
+		return err
+	}
+	sa := &windows.SecurityAttributes{
+		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
+		SecurityDescriptor: absoluteSD,
+	}
+	pathPtr, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return err
+	}
+	err = windows.CreateDirectory(pathPtr, sa)
+	runtime.KeepAlive(sa)
+	runtime.KeepAlive(absoluteSD)
+	runtime.KeepAlive(sd)
+	if errors.Is(err, windows.ERROR_ALREADY_EXISTS) || errors.Is(err, windows.ERROR_FILE_EXISTS) {
+		return &os.PathError{Op: "mkdir", Path: path, Err: os.ErrExist}
+	}
+	if err != nil {
+		return &os.PathError{Op: "mkdir", Path: path, Err: err}
 	}
 	return nil
 }

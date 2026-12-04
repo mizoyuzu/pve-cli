@@ -1,7 +1,6 @@
 package transport
 
 import (
-	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -32,8 +31,8 @@ func TestNewRejectsQueryAndFragmentBaseURLs(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			client, err := New(Options{BaseURL: srv.URL + tc.suffix})
-			if err == nil {
-				_, err = client.DoRaw(context.Background(), &Request{Method: http.MethodGet, Path: "/version"})
+			if client != nil {
+				t.Fatalf("New client = %#v, want nil", client)
 			}
 			const wantErr = "transport: BaseURL must not include a query or fragment"
 			if err == nil || err.Error() != wantErr {

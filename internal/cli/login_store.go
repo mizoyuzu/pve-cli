@@ -203,7 +203,7 @@ func loginCredentialLockPathFor(current *user.User, rootDir string) (string, err
 	// temp root. The selected root is stable across processes and independent of
 	// TMPDIR, config overrides, and the account home.
 	lockDir := filepath.Join(rootDir, loginCredentialLockDirectoryName(current.Uid))
-	if err := os.Mkdir(lockDir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+	if err := createLoginLockDirectory(lockDir, current.Uid); err != nil && !errors.Is(err, os.ErrExist) {
 		return "", fmt.Errorf("create login lock directory: %w", err)
 	}
 	info, err := os.Lstat(lockDir)

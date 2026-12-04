@@ -186,16 +186,15 @@ that generation may remain orphaned and later logins skip it rather than
 overwriting it. Failed config saves remove only the newly staged account.
 Login commits and config read-modify-write commands use a per-user OS advisory
 lock in a private directory named
-`pve-cli-auth-lock-<user-id-hash>/auth-login.lock`. Linux prefers the
-system-managed `/run/user/<uid>` directory when it is present and has the
-expected owner and private permissions. Otherwise, `pc` uses a fixed OS system
-temporary directory (`/tmp` on most Unix systems, `/private/tmp` on macOS, and
-the system Windows `Temp` directory); it never uses `TMPDIR`/`TMP`/`TEMP` to
-choose the lock root. The lock is independent of the account home, XDG config
-home, and config-file path, and is held through keyring writes, config saves,
-rollback, and the high-water update. On Linux, an absent runtime directory uses
-the fixed temp root; a present but unsafe runtime directory causes a fail-closed
-error. Same-process transactions are also gated
+`pve-cli-auth-lock-<user-id-hash>/auth-login.lock`. `pc` uses a fixed OS system
+temporary directory (`/tmp` on Linux and most Unix systems, `/private/tmp` on
+macOS, and the system Windows `Temp` directory); it never uses
+`TMPDIR`/`TMP`/`TEMP` or the session-dependent `/run/user/<uid>` directory to
+choose the lock root. The Linux lock root therefore remains the same whether a
+user session's runtime directory exists or not. The lock is independent of the
+account home, XDG config home, and config-file path, and is held through keyring
+writes, config saves, rollback, and the high-water update. Same-process
+transactions are also gated
 before opening the OS lock, which is necessary for process-associated `fcntl`
 locks. Lock acquisition is bounded to 30 seconds; if another login/config edit
 still holds it, the command asks you to retry.
