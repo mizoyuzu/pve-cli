@@ -99,13 +99,19 @@ bytes and obs-text are allowed. The client reserves `Authorization`,
 `Upgrade`, all `Sec-WebSocket-*` names, `Idempotency-Key`, and
 `X-Idempotency-Key`.
 
-Persisted profile headers are bound to that profile's effective endpoint.
-Endpoint comparison follows the URL actually dialed: omitted HTTP/HTTPS ports
-mean 80/443 for PVE/PDM, and PBS uses 8007. If `--server` or `PVE_CLI_SERVER`
-selects a different server, profile headers are skipped and a warning is printed;
-`PVE_CLI_HEADERS` and `--header` still apply. Changing a profile's server or
-provider clears saved headers when the effective endpoint changes. Re-run
-`pc config header set` afterwards to bind headers to the new endpoint.
+Persisted profile headers are bound to the endpoint stored independently in
+`headers_server` (normalized when possible), not merely to the profile's current
+`server` value. Endpoint comparison follows the URL actually dialed: omitted
+HTTP/HTTPS ports mean 80/443 for PVE/PDM, and PBS uses 8007. If `--server` or
+`PVE_CLI_SERVER` selects a different server, profile headers are skipped and a
+warning names the endpoint they were saved for; `PVE_CLI_HEADERS` and `--header`
+still apply. This independent binding also protects against an older `pc`
+version or other writer changing `server`/`provider` while preserving `headers`:
+the newer binary sees that `headers_server` still names the old endpoint, skips
+those headers, and warns. Changing a profile's server or provider with the
+current `pc config set` clears both saved headers and their binding when the
+effective endpoint changes. Re-run `pc config header set` afterwards to bind
+headers to the new endpoint.
 
 Manage the selected profile's persisted headers with:
 
@@ -127,6 +133,12 @@ explicitly print `Name: value` lines.
 > `0600`; prefer `PVE_CLI_HEADERS` for secret header values.
 
 ## Authentication
+
+Each `pc auth login` stores a keyring credential under a unique per-login
+account and points the saved profile at that staged entry. This avoids
+overwriting a credential that another profile or concurrent login still uses.
+After the profile is saved, an unshared prior keyring entry belonging to that
+profile may be removed; failed config saves remove only the newly staged entry.
 
 ### API token (recommended)
 

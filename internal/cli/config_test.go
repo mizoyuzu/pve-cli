@@ -166,11 +166,62 @@ func TestAuthLoginWritesProfileAndKeyring(t *testing.T) {
 	if p.Auth.Secret != "" {
 		t.Errorf("secret should not be inline when keyring works, got %q", p.Auth.Secret)
 	}
-	if p.Auth.SecretRef != "keyring://pve-cli/lab" {
-		t.Errorf("secret_ref = %q", p.Auth.SecretRef)
+	const keyringPrefix = "keyring://pve-cli/"
+	if !strings.HasPrefix(p.Auth.SecretRef, keyringPrefix) {
+		t.Fatalf("secret_ref = %q, want prefix %q", p.Auth.SecretRef, keyringPrefix)
 	}
-	if got, _ := keyring.Get("pve-cli", "lab"); got != "s3cr3t" {
+	account := strings.TrimPrefix(p.Auth.SecretRef, keyringPrefix)
+	if got, err := keyring.Get("pve-cli", account); err != nil || got != "s3cr3t" {
 		t.Errorf("keyring secret = %q, want s3cr3t", got)
+	}
+}
+
+func TestAuthLoginOnlyDeletesUnsharedPreviousKeyringEntry(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		shared bool
+	}{
+		{name: "unshared legacy entry is removed"},
+		{name: "entry referenced by another profile is kept", shared: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			keyring.MockInit()
+			noTTY(t)
+			path := withTempConfig(t)
+			const oldRef = "keyring://pve-cli/lab"
+			if err := keyring.Set("pve-cli", "lab", "old-secret"); err != nil {
+				t.Fatal(err)
+			}
+			profiles := map[string]config.Profile{
+				"lab": {
+					Provider: "pve", Server: "https://pve1:8006",
+					Auth: config.AuthConfig{Type: "token", TokenID: "old@pam!token", SecretRef: oldRef},
+				},
+			}
+			if tc.shared {
+				profiles["other"] = config.Profile{
+					Provider: "pve", Server: "https://pve2:8006",
+					Auth: config.AuthConfig{Type: "token", TokenID: "other@pam!token", SecretRef: oldRef},
+				}
+			}
+			if err := config.Save(path, &config.File{Profiles: profiles}); err != nil {
+				t.Fatal(err)
+			}
+
+			if _, err := runCLI(t, "auth", "login", "https://pve1:8006", "--token-id", "new@pam!token",
+				"--token-secret", "new-secret", "--profile", "lab", "--fingerprint", "sha256:AB"); err != nil {
+				t.Fatalf("auth login: %v", err)
+			}
+
+			got, err := keyring.Get("pve-cli", "lab")
+			if tc.shared {
+				if err != nil || got != "old-secret" {
+					t.Errorf("shared legacy credential = %q, %v; want old-secret", got, err)
+				}
+			} else if err == nil {
+				t.Errorf("unshared legacy credential remains as %q", got)
+			}
+		})
 	}
 }
 
@@ -229,6 +280,20 @@ func TestConfigHeaderCommandsPersistAndSelectProfile(t *testing.T) {
 	if _, err := runCLI(t, "--context", "corp", "config", "header", "set", "x-alpha: a"); err != nil {
 		t.Fatalf("set on selected context: %v", err)
 	}
+	endpoint, err := runCLI(t, "config", "get", "profiles.home-profile.headers_server")
+	if err != nil {
+		t.Fatalf("get headers_server: %v", err)
+	}
+	if strings.TrimSpace(endpoint) != "https://home:8006" {
+		t.Errorf("headers_server = %q, want normalized home endpoint", endpoint)
+	}
+	view, err := runCLI(t, "config", "view")
+	if err != nil {
+		t.Fatalf("config view with headers_server: %v", err)
+	}
+	if !strings.Contains(view, "headers_server: https://home:8006") {
+		t.Errorf("config view omitted saved header endpoint:\n%s", view)
+	}
 	list, err := runCLI(t, "config", "header", "list")
 	if err != nil {
 		t.Fatal(err)
@@ -270,6 +335,9 @@ func TestConfigHeaderCommandsPersistAndSelectProfile(t *testing.T) {
 	}
 	if len(f.Profiles["corp-profile"].Headers) != 0 {
 		t.Errorf("corp header was not removed: %#v", f.Profiles["corp-profile"].Headers)
+	}
+	if got := f.Profiles["corp-profile"].HeadersServer; got != "" {
+		t.Errorf("headers_server after removing last header = %q, want empty", got)
 	}
 }
 

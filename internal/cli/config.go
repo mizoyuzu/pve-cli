@@ -3,6 +3,8 @@ package cli
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -161,6 +163,7 @@ func newConfigHeaderCmd(a *app) *cobra.Command {
 				}
 				headers[name] = value
 				profile.Headers = headers
+				profile.HeadersServer = normalizedHeaderEndpoint(profile.Provider, profile.Server)
 				f.Profiles[profileName] = profile
 				return config.Save(config.DefaultPath(), f)
 			},
@@ -187,6 +190,9 @@ func newConfigHeaderCmd(a *app) *cobra.Command {
 							delete(profile.Headers, existing)
 						}
 					}
+				}
+				if len(profile.Headers) == 0 {
+					profile.HeadersServer = ""
 				}
 				f.Profiles[profileName] = profile
 				return config.Save(config.DefaultPath(), f)
@@ -532,8 +538,8 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 			if auth.Type == "ticket" {
 				existing := f.Profiles[profile]
 				profileHeaders := existing.Headers
-				if len(profileHeaders) > 0 && !config.SameServerFor(existing.Provider, existing.Server, provider, server) {
-					warnProfileHeadersSkipped(profile, existing.Server, server)
+				if len(profileHeaders) > 0 && !config.HeadersMatch(existing, provider, server) {
+					warnProfileHeadersSkipped(profile, profileHeadersEndpoint(existing), server)
 					profileHeaders = nil
 					warnedHeadersMismatch = true
 				}
@@ -564,32 +570,38 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 			}
 			existing := f.Profiles[profile]
 			preservedHeaders := existing.Headers
-			if len(preservedHeaders) > 0 && !config.SameServerFor(existing.Provider, existing.Server, provider, server) {
+			preservedHeadersServer := ""
+			if len(preservedHeaders) > 0 && !config.HeadersMatch(existing, provider, server) {
 				preservedHeaders = nil
 				if auth.Type != "ticket" || !warnedHeadersMismatch {
-					warnProfileHeadersSkipped(profile, existing.Server, server)
+					warnProfileHeadersSkipped(profile, profileHeadersEndpoint(existing), server)
+				}
+			} else if len(preservedHeaders) > 0 {
+				preservedHeadersServer = existing.HeadersServer
+				if preservedHeadersServer == "" {
+					preservedHeadersServer = normalizedHeaderEndpoint(provider, server)
 				}
 			}
 
-			previousCredential, previousCredentialErr := keyring.Get(keyringService, profile)
-			keyringSetErr := previousCredentialErr
-			credentialStoredInKeyring := false
-			if previousCredentialErr == nil || errors.Is(previousCredentialErr, keyring.ErrNotFound) {
-				keyringSetErr = keyring.Set(keyringService, profile, cred)
-				credentialStoredInKeyring = keyringSetErr == nil
+			stagedKeyringAccount, err := newLoginKeyringAccount(profile)
+			if err != nil {
+				return fmt.Errorf("generate unique keyring account: %w", err)
 			}
-			if keyringSetErr != nil {
+			previousSecretRef := existing.Auth.SecretRef
+			credentialStoredInKeyring := false
+			if keyringSetErr := keyring.Set(keyringService, stagedKeyringAccount, cred); keyringSetErr != nil {
 				fmt.Fprintf(os.Stderr, "[pc] keyring unavailable (%v); storing credential in config file\n", keyringSetErr)
 				auth.Secret = cred
 			} else {
-				auth.SecretRef = fmt.Sprintf("keyring://%s/%s", keyringService, profile)
+				credentialStoredInKeyring = true
+				auth.SecretRef = fmt.Sprintf("keyring://%s/%s", keyringService, stagedKeyringAccount)
 			}
-
 			prof := config.Profile{
-				Provider: orElse(provider, "pve"),
-				Server:   server,
-				Auth:     auth,
-				Headers:  preservedHeaders,
+				Provider:      orElse(provider, "pve"),
+				Server:        server,
+				Auth:          auth,
+				Headers:       preservedHeaders,
+				HeadersServer: preservedHeadersServer,
 			}
 			prof.TLS.Fingerprint = fingerprint
 			if insecure {
@@ -602,17 +614,16 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 
 			if err := config.Save(path, f); err != nil {
 				if credentialStoredInKeyring {
-					var restoreErr error
-					if errors.Is(previousCredentialErr, keyring.ErrNotFound) {
-						restoreErr = keyring.Delete(keyringService, profile)
-					} else {
-						restoreErr = keyring.Set(keyringService, profile, previousCredential)
-					}
-					if restoreErr != nil {
-						fmt.Fprintf(os.Stderr, "[pc] warning: could not restore the previous keyring credential after config save failed: %v\n", restoreErr)
+					if cleanupErr := keyring.Delete(keyringService, stagedKeyringAccount); cleanupErr != nil && !errors.Is(cleanupErr, keyring.ErrNotFound) {
+						fmt.Fprintf(os.Stderr, "[pc] warning: could not remove staged keyring credential after config save failed: %v\n", cleanupErr)
 					}
 				}
 				return err
+			}
+			if previousAccount, ok := previousProfileKeyringAccount(previousSecretRef, profile); ok && previousAccount != stagedKeyringAccount && !otherProfileReferencesSecretRef(f, profile, previousSecretRef) {
+				if cleanupErr := keyring.Delete(keyringService, previousAccount); cleanupErr != nil && !errors.Is(cleanupErr, keyring.ErrNotFound) {
+					fmt.Fprintf(stderrWriter(), "[pc] warning: could not remove previous keyring credential: %v\n", cleanupErr)
+				}
 			}
 			fmt.Fprintf(os.Stdout, "saved profile %q and set it as the current context (%s)\n", profile, path)
 			// One-time onboarding nudge: the command tree is deep, so shell
@@ -645,8 +656,51 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 	return cmd
 }
 
-func warnProfileHeadersSkipped(profile, profileServer, targetServer string) {
-	fmt.Fprintf(stderrWriter(), "[pc] warning: saved headers for profile %q were not sent because target server %q differs from profile server %q; use --header/PVE_CLI_HEADERS or set the profile server and re-run `pc config header set` to bind headers to this server\n", profile, targetServer, profileServer)
+func warnProfileHeadersSkipped(profile, headersServer, targetServer string) {
+	fmt.Fprintf(stderrWriter(), "[pc] warning: saved headers for profile %q were not sent because target server %q differs from the endpoint %q headers were saved for; use --header/PVE_CLI_HEADERS or re-run `pc config header set` to bind headers to this server\n", profile, targetServer, headersServer)
+}
+
+func normalizedHeaderEndpoint(provider, server string) string {
+	if normalized, ok := config.NormalizeEndpoint(provider, server); ok {
+		return normalized
+	}
+	return server
+}
+
+func profileHeadersEndpoint(profile config.Profile) string {
+	if profile.HeadersServer != "" {
+		return profile.HeadersServer
+	}
+	return profile.Server
+}
+
+func newLoginKeyringAccount(profile string) (string, error) {
+	var random [16]byte
+	if _, err := rand.Read(random[:]); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%s:%d-%s", profile, time.Now().UnixNano(), hex.EncodeToString(random[:])), nil
+}
+
+func previousProfileKeyringAccount(secretRef, profile string) (string, bool) {
+	prefix := "keyring://" + keyringService + "/"
+	if !strings.HasPrefix(secretRef, prefix) {
+		return "", false
+	}
+	account := strings.TrimPrefix(secretRef, prefix)
+	if account == "" || (account != profile && !strings.HasPrefix(account, profile+":")) {
+		return "", false
+	}
+	return account, true
+}
+
+func otherProfileReferencesSecretRef(f *config.File, profile, secretRef string) bool {
+	for name, other := range f.Profiles {
+		if name != profile && other.Auth.SecretRef == secretRef {
+			return true
+		}
+	}
+	return false
 }
 
 // verifyTicketLogin performs a ticket login at `auth login` time when a

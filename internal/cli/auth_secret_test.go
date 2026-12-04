@@ -47,7 +47,20 @@ const loginFP = "sha256:AB"
 
 func loginKeyringSecret(t *testing.T, profile string) string {
 	t.Helper()
-	v, err := keyring.Get(keyringService, profile)
+	f, err := config.Load(config.DefaultPath())
+	if err != nil {
+		t.Fatalf("load profile config: %v", err)
+	}
+	p, ok := f.Profiles[profile]
+	if !ok {
+		t.Fatalf("profile %q not found in config", profile)
+	}
+	const keyringPrefix = "keyring://pve-cli/"
+	if !strings.HasPrefix(p.Auth.SecretRef, keyringPrefix) {
+		t.Fatalf("profile %q secret_ref = %q, want prefix %q", profile, p.Auth.SecretRef, keyringPrefix)
+	}
+	account := strings.TrimPrefix(p.Auth.SecretRef, keyringPrefix)
+	v, err := keyring.Get(keyringService, account)
 	if err != nil {
 		t.Fatalf("keyring get: %v", err)
 	}

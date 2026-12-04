@@ -122,11 +122,9 @@ func clearHeadersForEndpointChange(m map[string]any, profileName, field, newValu
 		return false
 	}
 	value, exists := profile["headers"]
-	if !exists {
-		return false
-	}
 	delete(profile, "headers")
-	return hasConfiguredHeaders(value)
+	delete(profile, "headers_server")
+	return exists && hasConfiguredHeaders(value)
 }
 
 func hasConfiguredHeaders(value any) bool {

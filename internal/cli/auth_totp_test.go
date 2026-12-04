@@ -324,6 +324,24 @@ func TestAuthLoginRestoresPreviousCredentialWhenConfigSaveFails(t *testing.T) {
 	keyring.MockInit()
 	noTTY(t)
 	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	probePath := filepath.Join(dir, "write-probe")
+	probe, probeErr := os.Create(probePath)
+	if probeErr == nil {
+		_ = probe.Close()
+		_ = os.Remove(probePath)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatalf("restore temp directory permissions after write probe: %v", err)
+	}
+	if probeErr == nil {
+		t.Skip("directory mode 0500 still permits writes (likely root or ACL permissions); cannot test config-save rollback")
+	}
+	if !os.IsPermission(probeErr) {
+		t.Fatalf("write probe failed for a reason other than permissions: %v", probeErr)
+	}
 	path := filepath.Join(dir, "config.yaml")
 	t.Setenv("PVE_CLI_CONFIG", path)
 	t.Setenv("PVE_CLI_OTP", "")
@@ -380,6 +398,62 @@ func TestAuthLoginRestoresPreviousCredentialWhenConfigSaveFails(t *testing.T) {
 	}
 	if got := f.Profiles["lab"].Server; got != "https://old.example:8006" {
 		t.Errorf("failed save changed the old profile server to %q", got)
+	}
+	if got := f.Profiles["lab"].Auth.SecretRef; got != "keyring://pve-cli/lab" {
+		t.Errorf("failed save changed the old profile secret_ref to %q, want the previous keyring entry", got)
+	}
+}
+
+func TestAuthLoginPreservesOrBindsSavedHeaderEndpoint(t *testing.T) {
+	noTTY(t)
+	t.Setenv("PVE_CLI_HEADERS", "")
+	for _, tc := range []struct {
+		name            string
+		headerEndpoint  string
+		wantEndpointSet bool
+	}{
+		{name: "matching binding", headerEndpoint: "https://PVE.example:443/", wantEndpointSet: true},
+		{name: "legacy headers", wantEndpointSet: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			keyring.MockInit()
+			path := withTempConfig(t)
+			const server = "https://pve.example"
+			if err := config.Save(path, &config.File{Profiles: map[string]config.Profile{
+				"lab": {
+					Provider: "pve", Server: server,
+					Auth:    config.AuthConfig{Type: "token", TokenID: "old@pam!token"},
+					Headers: config.Headers{"X-Route": "gateway"}, HeadersServer: tc.headerEndpoint,
+				},
+			}}); err != nil {
+				t.Fatal(err)
+			}
+
+			if _, err := runCLI(t, "auth", "login", server, "--token-id", "new@pam!token", "--token-secret", "new-secret",
+				"--profile", "lab", "--fingerprint", "sha256:"+strings.Repeat("ab", 32)); err != nil {
+				t.Fatalf("auth login: %v", err)
+			}
+			f, err := config.Load(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			profile := f.Profiles["lab"]
+			if got := profile.Headers["X-Route"]; got != "gateway" {
+				t.Errorf("saved header = %q, want gateway", got)
+			}
+			if tc.wantEndpointSet && profile.HeadersServer == "" {
+				t.Fatal("auth login left saved headers without an endpoint binding")
+			}
+			if tc.headerEndpoint != "" && profile.HeadersServer != tc.headerEndpoint {
+				t.Errorf("matching header binding changed to %q, want preserved %q", profile.HeadersServer, tc.headerEndpoint)
+			}
+			if tc.headerEndpoint == "" {
+				want, ok := config.NormalizeEndpoint("pve", server)
+				if !ok || profile.HeadersServer != want {
+					t.Errorf("legacy headers rebound to %q, want normalized endpoint %q", profile.HeadersServer, want)
+				}
+			}
+		})
 	}
 }
 

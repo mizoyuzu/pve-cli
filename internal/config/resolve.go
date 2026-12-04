@@ -219,10 +219,10 @@ func Resolve(f *File, ov Overrides) (*Settings, error) {
 	s.Server = WithDefaultPort(s.Provider, s.Server)
 	var profileHeaders Headers
 	if profName != "" && len(sel.prof.Headers) > 0 {
-		if SameServerFor(sel.prof.Provider, sel.prof.Server, s.Provider, s.Server) {
+		if HeadersMatch(sel.prof, s.Provider, s.Server) {
 			profileHeaders = sel.prof.Headers
 		} else {
-			warnProfileHeadersSkipped(ov.Warn, profName, sel.prof.Server, s.Server)
+			warnProfileHeadersSkipped(ov.Warn, profName, headersEndpoint(sel.prof), s.Server)
 		}
 	}
 	s.Headers, err = ResolveHeaders(profileHeaders, profName, ov.Headers)
@@ -248,6 +248,27 @@ func SameServerFor(providerA, a, providerB, b string) bool {
 // configured API port, 8007, regardless of scheme. Trailing slashes are ignored.
 func SameServer(provider, a, b string) bool {
 	return SameServerFor(provider, a, provider, b)
+}
+
+// NormalizeEndpoint returns the canonical endpoint URL and whether server is
+// an absolute URL with a host. The normalization follows the endpoint implied
+// by the provider, including its default port.
+func NormalizeEndpoint(provider, server string) (string, bool) {
+	return normalizeServer(provider, server)
+}
+
+// HeadersMatch reports whether profile's persisted headers are bound to the
+// effective endpoint. HeadersServer is authoritative when present; older
+// profiles without it retain the historical binding to Server.
+func HeadersMatch(profile Profile, provider, server string) bool {
+	return SameServerFor(profile.Provider, headersEndpoint(profile), provider, server)
+}
+
+func headersEndpoint(profile Profile) string {
+	if profile.HeadersServer != "" {
+		return profile.HeadersServer
+	}
+	return profile.Server
 }
 
 func sameServerEndpoint(providerA, a, providerB, b string) bool {
@@ -303,11 +324,11 @@ func normalizeServer(provider, server string) (string, bool) {
 	return u.String(), true
 }
 
-func warnProfileHeadersSkipped(w io.Writer, profile, profileServer, effectiveServer string) {
+func warnProfileHeadersSkipped(w io.Writer, profile, headersServer, effectiveServer string) {
 	if w == nil {
 		w = os.Stderr
 	}
-	fmt.Fprintf(w, "[pc] warning: saved headers for profile %q were not sent because the effective server %q differs from the profile server %q; use --header/PVE_CLI_HEADERS or set the profile server and re-run `pc config header set` to bind headers to this server\n", profile, effectiveServer, profileServer)
+	fmt.Fprintf(w, "[pc] warning: saved headers for profile %q were not sent because the effective server %q differs from the endpoint %q headers were saved for; use --header/PVE_CLI_HEADERS or re-run `pc config header set` to bind headers to this server\n", profile, effectiveServer, headersServer)
 }
 
 // WithDefaultPort fills in PBS's API port (8007) when a pbs server URL names no

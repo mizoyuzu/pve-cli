@@ -58,6 +58,9 @@ func TestSetValueClearsHeadersWhenProfileServerChanges(t *testing.T) {
 	if got := f.Profiles["home"].Headers; len(got) != 0 {
 		t.Errorf("headers after server change = %#v, want none", got)
 	}
+	if got := f.Profiles["home"].HeadersServer; got != "" {
+		t.Errorf("headers_server after server change = %q, want empty", got)
+	}
 }
 
 func TestSetValueKeepsHeadersWhenProfileServerIsSemanticallySame(t *testing.T) {
@@ -265,8 +268,9 @@ func writeProfileWithHeaders(t *testing.T, path, server, provider string) {
 	t.Helper()
 	if err := Save(path, &File{Profiles: map[string]Profile{
 		"home": {
-			Provider: provider,
-			Server:   server,
+			Provider:      provider,
+			Server:        server,
+			HeadersServer: server,
 			Headers: Headers{
 				"Authorization":    "Bearer header-secret",
 				"X-Request-Source": "source-pc",

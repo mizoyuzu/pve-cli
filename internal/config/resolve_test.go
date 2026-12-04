@@ -226,6 +226,46 @@ func TestResolveSkipsProfileHeadersWhenProviderOverrideChangesEndpoint(t *testin
 	}
 }
 
+func TestResolveProfileHeadersUseIndependentEndpointBinding(t *testing.T) {
+	t.Setenv("PVE_CLI_HEADERS", "")
+	for _, tc := range []struct {
+		name          string
+		headersServer string
+		wantHeader    bool
+		wantWarning   string
+	}{
+		{name: "mismatched binding despite matching profile server", headersServer: "https://gateway-old:443", wantWarning: "https://gateway-old:443"},
+		{name: "matching binding", headersServer: "https://PVE1:8006/", wantHeader: true},
+		{name: "legacy binding falls back to profile server", wantHeader: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := baseFile()
+			p := f.Profiles["homelab"]
+			p.Auth.Secret = ""
+			p.Headers = Headers{"X-Saved": "gateway-credential"}
+			p.HeadersServer = tc.headersServer
+			f.Profiles["homelab"] = p
+			var warning bytes.Buffer
+
+			s, err := Resolve(f, Overrides{Warn: &warning})
+			if err != nil {
+				t.Fatal(err)
+			}
+			gotHeader := s.Headers["X-Saved"] == "gateway-credential"
+			if gotHeader != tc.wantHeader {
+				t.Errorf("saved header present = %t, want %t (headers %#v)", gotHeader, tc.wantHeader, s.Headers)
+			}
+			if tc.wantWarning != "" {
+				if !strings.Contains(warning.String(), tc.wantWarning) || !strings.Contains(warning.String(), "were not sent") {
+					t.Errorf("warning %q should name saved endpoint %q and explain skip", warning.String(), tc.wantWarning)
+				}
+			} else if warning.Len() > 0 {
+				t.Errorf("unexpected warning for matching/legacy binding: %q", warning.String())
+			}
+		})
+	}
+}
+
 func TestSameServerNormalizesDefaultPortAndTrailingSlash(t *testing.T) {
 	cases := []struct {
 		provider, a, b string
