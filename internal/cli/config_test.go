@@ -536,12 +536,24 @@ func TestAuthLoginDoesNotOverwriteCredentialReferencedByAnotherConfig(t *testing
 func TestAuthLoginAbortsWhenCandidateCheckFails(t *testing.T) {
 	keyring.MockInitWithError(errors.New("keyring lookup unavailable"))
 	t.Cleanup(keyring.MockInit)
+	previousGet := getLoginCredential
+	var checkedCredentialCandidates []string
+	getLoginCredential = func(service, account string) (string, error) {
+		if service == keyringCredentialService {
+			checkedCredentialCandidates = append(checkedCredentialCandidates, account)
+		}
+		return keyring.Get(service, account)
+	}
+	t.Cleanup(func() { getLoginCredential = previousGet })
 	path := withTempConfig(t)
 	_, err := runCLI(t, "auth", "login", "https://pve.example:8006",
 		"--token-id", "svc@pve!cli", "--token-secret", "inline-secret",
 		"--fingerprint", "sha256:AB", "--profile", "lab")
 	if err == nil || !strings.Contains(err.Error(), "inspect keyring") {
 		t.Fatalf("auth login with unreadable candidate lookup error = %v, want abort", err)
+	}
+	if len(checkedCredentialCandidates) != 1 || checkedCredentialCandidates[0] != "lab:1" {
+		t.Errorf("production candidate lookups = %q, want the legacy candidate that failed closed", checkedCredentialCandidates)
 	}
 	if strings.Contains(err.Error(), "inline-secret") {
 		t.Errorf("keyring lookup error exposed the credential: %v", err)
@@ -556,18 +568,29 @@ func TestAuthLoginFallsBackInlineWhenCredentialSetFailsAfterCandidateCheck(t *te
 	t.Cleanup(keyring.MockInit)
 	path := withTempConfig(t)
 	previousStore := storeLoginCredential
-	candidateWasAbsent := false
+	previousGet := getLoginCredential
+	stagedCandidate := ""
+	lookedUpCandidates := make(map[string]error)
+	getLoginCredential = func(service, account string) (string, error) {
+		value, err := keyring.Get(service, account)
+		if service == keyringCredentialService {
+			lookedUpCandidates[account] = err
+		}
+		return value, err
+	}
 	storeLoginCredential = func(service, account, _ string) error {
 		generation, parsed := loginCredentialAccountGeneration("lab", account)
 		_, nonce, hasNonce := strings.Cut(strings.TrimPrefix(account, "lab:"), ":")
 		if service != keyringCredentialService || !parsed || generation != "1" || !hasNonce || !isLoginCredentialNonce(nonce) {
 			t.Errorf("unexpected candidate passed to keyring Set: %s/%s", service, account)
 		}
-		_, lookupErr := keyring.Get(service, account)
-		candidateWasAbsent = errors.Is(lookupErr, keyring.ErrNotFound)
+		stagedCandidate = account
 		return errors.New("keyring Set unavailable")
 	}
-	t.Cleanup(func() { storeLoginCredential = previousStore })
+	t.Cleanup(func() {
+		storeLoginCredential = previousStore
+		getLoginCredential = previousGet
+	})
 	var stderr string
 	var loginErr error
 	stderr = captureStderr(t, func() {
@@ -578,8 +601,8 @@ func TestAuthLoginFallsBackInlineWhenCredentialSetFailsAfterCandidateCheck(t *te
 	if loginErr != nil {
 		t.Fatalf("auth login after confirmed-absent candidate and failed Set: %v", loginErr)
 	}
-	if !candidateWasAbsent {
-		t.Fatal("inline fallback occurred without confirming the candidate account was absent")
+	if stagedCandidate == "" || !errors.Is(lookedUpCandidates[stagedCandidate], keyring.ErrNotFound) {
+		t.Fatalf("production lookup did not confirm the staged nonce candidate %q absent; lookups=%v", stagedCandidate, lookedUpCandidates)
 	}
 	if strings.Contains(stderr, "inline-secret") {
 		t.Errorf("keyring Set warning exposed the credential: %q", stderr)

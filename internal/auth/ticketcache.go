@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -20,6 +21,13 @@ type TicketCache interface {
 	Load() (CachedTicket, bool)
 	Save(CachedTicket)
 	Delete()
+}
+
+// TicketRejector records that one exact cached ticket was rejected. The marker
+// is independent of the cache value, so retiring an old ticket cannot erase a
+// replacement published concurrently.
+type TicketRejector interface {
+	Reject(ticket string)
 }
 
 // CachedTicket is a persisted ticket. Ticket is the raw ticket string (used as
@@ -61,6 +69,8 @@ type KeyringTicketCache struct {
 	Service string
 	Key     string
 }
+
+const ticketRejectionService = "pve-cli-ticket-rejections-v1"
 
 // NewKeyringTicketCache returns the cache entry for user@server on provider
 // ("" means pve) under service. Header-routed tickets use a versioned digest
@@ -109,6 +119,12 @@ func (k *KeyringTicketCache) Load() (CachedTicket, bool) {
 	if json.Unmarshal([]byte(v), &c) != nil {
 		return c, false
 	}
+	if c.Ticket != "" {
+		_, err := keyring.Get(ticketRejectionService, k.rejectionAccount(c.Ticket))
+		if err == nil || !errors.Is(err, keyring.ErrNotFound) {
+			return CachedTicket{}, false
+		}
+	}
 	return c, true
 }
 
@@ -124,4 +140,27 @@ func (k *KeyringTicketCache) Save(c CachedTicket) {
 // Delete removes the cached ticket; errors (e.g. no entry) are ignored.
 func (k *KeyringTicketCache) Delete() {
 	_ = keyring.Delete(k.Service, k.Key)
+}
+
+// Reject adds a persistent marker for exactly ticket under this cache key.
+// Neither the marker account nor its service contains the bearer ticket.
+func (k *KeyringTicketCache) Reject(ticket string) {
+	if k == nil || ticket == "" {
+		return
+	}
+	_ = keyring.Set(ticketRejectionService, k.rejectionAccount(ticket), "rejected")
+}
+
+func (k *KeyringTicketCache) rejectionAccount(ticket string) string {
+	h := sha256.New()
+	writeField := func(value string) {
+		var size [8]byte
+		binary.BigEndian.PutUint64(size[:], uint64(len(value)))
+		_, _ = h.Write(size[:])
+		_, _ = h.Write([]byte(value))
+	}
+	writeField(k.Service)
+	writeField(k.Key)
+	writeField(ticket)
+	return "ticket-rejected:v1:" + hex.EncodeToString(h.Sum(nil))
 }

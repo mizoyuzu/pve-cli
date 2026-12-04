@@ -6,6 +6,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/zalando/go-keyring"
 )
 
 // renewServer issues "PVE:t<N>" tickets. Renewals (password = a ticket) get
@@ -15,6 +17,46 @@ type renewServer struct {
 	renewStatus int
 	passwords   []string
 	n           int
+}
+
+type synchronizedTicketCache struct {
+	mu       sync.Mutex
+	ticket   CachedTicket
+	has      bool
+	rejected map[string]struct{}
+}
+
+func (c *synchronizedTicketCache) Load() (CachedTicket, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.has {
+		return CachedTicket{}, false
+	}
+	if _, rejected := c.rejected[c.ticket.Ticket]; rejected {
+		return CachedTicket{}, false
+	}
+	return c.ticket, true
+}
+
+func (c *synchronizedTicketCache) Save(ticket CachedTicket) {
+	c.mu.Lock()
+	c.ticket, c.has = ticket, true
+	c.mu.Unlock()
+}
+
+func (c *synchronizedTicketCache) Delete() {
+	c.mu.Lock()
+	c.ticket, c.has = CachedTicket{}, false
+	c.mu.Unlock()
+}
+
+func (c *synchronizedTicketCache) Reject(ticket string) {
+	c.mu.Lock()
+	if c.rejected == nil {
+		c.rejected = make(map[string]struct{})
+	}
+	c.rejected[ticket] = struct{}{}
+	c.mu.Unlock()
 }
 
 func (s *renewServer) start(t *testing.T) *httptest.Server {
@@ -102,8 +144,8 @@ func TestTicketCachedRenewal5xxAdoptsCachedTicket(t *testing.T) {
 	}
 }
 
-// After Invalidate the provider never reloads the rejected ticket, while the
-// shared cache remains untouched for other processes and concurrent renewals.
+// After Invalidate the provider never reloads the rejected ticket. A separate
+// marker lets other processes skip it without touching a concurrent replacement.
 func TestTicketInvalidateBypassesCacheWithoutDeleting(t *testing.T) {
 	s := &renewServer{}
 	srv := s.start(t)
@@ -124,9 +166,75 @@ func TestTicketInvalidateBypassesCacheWithoutDeleting(t *testing.T) {
 	}
 }
 
+func TestTicketInvalidateRetiresPersistedTicketAcrossProviders(t *testing.T) {
+	keyring.MockInit()
+	s := &renewServer{}
+	srv := s.start(t)
+	cache := NewKeyringTicketCache("svc", "pve", srv.URL, tfaUser)
+	cache.Save(CachedTicket{User: tfaUser, Ticket: "PVE:stale", Issued: time.Now()})
+
+	first, _ := NewTicket(srv.URL, tfaUser, tfaPassword, srv.Client())
+	first.Cache = cache
+	if got := cookieValue(t, first); got != "PVE:stale" {
+		t.Fatalf("first provider loaded %q, want stale ticket", got)
+	}
+	if !first.Invalidate() {
+		t.Fatal("Invalidate() = false for the persisted ticket")
+	}
+
+	second, _ := NewTicket(srv.URL, tfaUser, tfaPassword, srv.Client())
+	second.Cache = NewKeyringTicketCache("svc", "pve", srv.URL, tfaUser)
+	if got := cookieValue(t, second); got != "PVE:t1" {
+		t.Fatalf("a later provider did not fall back from the rejected ticket: %q", got)
+	}
+	if len(s.passwords) != 1 || s.passwords[0] != tfaPassword {
+		t.Errorf("later provider retried the persisted ticket instead of password login: %q", s.passwords)
+	}
+	if _, ok := cache.Load(); ok {
+		t.Fatal("rejected persisted ticket remained loadable by a later provider")
+	}
+}
+
+func TestTicketInvalidateDoesNotRejectConcurrentReplacement(t *testing.T) {
+	s := &renewServer{}
+	srv := s.start(t)
+	cache := &synchronizedTicketCache{
+		ticket: CachedTicket{User: tfaUser, Ticket: "PVE:T1", Issued: time.Now()},
+		has:    true,
+	}
+	tp, _ := NewTicket(srv.URL, tfaUser, tfaPassword, srv.Client())
+	tp.Cache = cache
+	if got := cookieValue(t, tp); got != "PVE:T1" {
+		t.Fatalf("provider loaded %q, want T1", got)
+	}
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var invalidated bool
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		invalidated = tp.Invalidate()
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		cache.Save(CachedTicket{User: tfaUser, Ticket: "PVE:T2", Issued: time.Now()})
+	}()
+	close(start)
+	wg.Wait()
+	if !invalidated {
+		t.Fatal("Invalidate() = false for cache-adopted T1")
+	}
+	if got, ok := cache.Load(); !ok || got.Ticket != "PVE:T2" {
+		t.Fatalf("concurrent T2 replacement was rejected with T1: %+v, %t", got, ok)
+	}
+}
+
 // A successful request verifies the adopted ticket: a later 401 no longer
-// invalidates it. An unverified cache-adopted ticket is bypassed locally, but
-// never removed with a racy Load-then-Delete sequence.
+// invalidates it. An unverified cached ticket is rejected by exact identity,
+// not removed with a racy Load-then-Delete sequence.
 func TestTicketVerifiedAndInvalidateLeavesCache(t *testing.T) {
 	s := &renewServer{}
 	srv := s.start(t)
@@ -151,7 +259,7 @@ func TestTicketVerifiedAndInvalidateLeavesCache(t *testing.T) {
 	if !tp2.Invalidate() {
 		t.Fatal("Invalidate() = false for an unverified cache-adopted ticket")
 	}
-	if !cache2.ok || cache2.c.Ticket != "PVE:newer-from-another-process" || cache2.deletes != 0 {
+	if !cache2.ok || cache2.c.Ticket != "PVE:newer-from-another-process" || cache2.deletes != 0 || !cache2.rejected["PVE:old"] {
 		t.Errorf("invalidation must leave a newer shared cache entry untouched: %+v", cache2)
 	}
 }

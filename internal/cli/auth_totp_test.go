@@ -183,6 +183,9 @@ func TestAuthLoginProcessWorker(t *testing.T) {
 	}
 	t.Setenv("PVE_CLI_CONFIG", os.Getenv(authLoginWorkerConfigEnv))
 	t.Setenv("PVE_CLI_SERVER", "")
+	t.Setenv("PVE_CLI_USER", "")
+	t.Setenv("PVE_CLI_PASSWORD", "")
+	t.Setenv("PVE_CLI_TOKEN_SECRET", "")
 	t.Setenv("PVE_CLI_OTP", "")
 	t.Setenv("PVE_CLI_HEADERS", "")
 	t.Setenv("PVE_CLI_PROFILE", "")
@@ -227,6 +230,9 @@ func startAuthLoginChildProcessWithExpectedError(t *testing.T, configPath, expec
 		authLoginWorkerConfigEnv:        configPath,
 		"PVE_CLI_CONFIG":                configPath,
 		"PVE_CLI_SERVER":                "",
+		"PVE_CLI_USER":                  "",
+		"PVE_CLI_PASSWORD":              "",
+		"PVE_CLI_TOKEN_SECRET":          "",
 		"PVE_CLI_OTP":                   "",
 		"PVE_CLI_HEADERS":               "",
 		"PVE_CLI_PROFILE":               "",
@@ -660,6 +666,65 @@ func TestAuthLoginRedirectWarningDoesNotExposeLocationQuery(t *testing.T) {
 	}
 }
 
+func TestAuthLoginMalformedRedirectLocationDoesNotExposeQuery(t *testing.T) {
+	totpEnv(t)
+	noTTY(t)
+	const sensitive = "fake-sensitive-query-value-a91d"
+	var targetHits, sourceHits atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		targetHits.Add(1)
+		_, _ = w.Write([]byte(`{"data":{"ticket":"unexpected"}}`))
+	}))
+	t.Cleanup(target.Close)
+	source := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		sourceHits.Add(1)
+		w.Header().Set("Location", target.URL+"/ticket%zz?credential="+sensitive)
+		w.WriteHeader(http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(source.Close)
+
+	certHash := sha256.Sum256(source.TLS.Certificates[0].Certificate[0])
+	fingerprint := "sha256:" + hex.EncodeToString(certHash[:])
+	restoreClientFactory := provider.SetTicketVerificationHTTPClientFactoryForTest(func(tlsConfig transport.TLSConfig, timeout time.Duration, headers ...http.Header) (*http.Client, error) {
+		client, err := transport.NewHTTPClient(tlsConfig, timeout, headers...)
+		if err != nil {
+			return nil, err
+		}
+		base, ok := client.Transport.(*http.Transport)
+		if !ok {
+			return nil, fmt.Errorf("ticket verification test transport has unexpected type %T", client.Transport)
+		}
+		routed := base.Clone()
+		routed.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+			if address != "same.example:443" {
+				return nil, fmt.Errorf("ticket verification dial target = %q, want same.example:443", address)
+			}
+			return (&net.Dialer{}).DialContext(ctx, network, source.Listener.Addr().String())
+		}
+		client.Transport = routed
+		return client, nil
+	})
+	t.Cleanup(restoreClientFactory)
+
+	args := []string{"auth", "login", "https://same.example", "--profile", "malformed-redirect",
+		"--user", totpUser, "--password-ref", "env:PC_TEST_TOTP_PW", "--otp", totpCode,
+		"--fingerprint", fingerprint}
+	var loginErr error
+	stderr := captureStderr(t, func() { _, loginErr = runCLI(t, args...) })
+	if loginErr != nil {
+		t.Fatalf("auth login with malformed redirect: %v (stderr %q)", loginErr, stderr)
+	}
+	if sourceHits.Load() != 1 || targetHits.Load() != 0 {
+		t.Errorf("malformed redirect requests: source=%d target=%d; want one source request and no follow", sourceHits.Load(), targetHits.Load())
+	}
+	if strings.Contains(stderr, sensitive) || strings.Contains(stderr, target.URL) {
+		t.Errorf("malformed redirect warning exposed Location data: %q", stderr)
+	}
+	if !strings.Contains(stderr, "ticket endpoint redirected the credential request; redirects are refused") {
+		t.Errorf("stderr is missing the safe redirect warning: %q", stderr)
+	}
+}
+
 func TestAuthLoginTicketCacheIsScopedToEffectiveHeaderRoute(t *testing.T) {
 	totpEnv(t)
 	noTTY(t)
@@ -776,8 +841,11 @@ func TestAuthLoginRestoresPreviousCredentialWhenConfigSaveFails(t *testing.T) {
 	if _, getErr := keyring.Get(keyringCredentialService, stagedCredentialAccount); getErr == nil {
 		t.Error("failed config save left the staged generated credential in the keyring")
 	}
-	if got, ok := ticketCache.Load(); !ok || got.Ticket != previousTicket.Ticket {
-		t.Errorf("failed profile commit changed the existing cached TFA ticket: %+v, loaded=%t", got, ok)
+	if got, ok := ticketCache.Load(); !ok || got.Ticket != totpTicket {
+		t.Errorf("failed profile commit did not preserve the newly verified TFA ticket: %+v, loaded=%t", got, ok)
+	}
+	if !strings.Contains(err.Error(), "route-scoped TFA ticket was cached") {
+		t.Errorf("profile-save error did not explain that the verified route ticket was cached: %v", err)
 	}
 	f, loadErr := config.Load(path)
 	if loadErr != nil {
@@ -791,7 +859,65 @@ func TestAuthLoginRestoresPreviousCredentialWhenConfigSaveFails(t *testing.T) {
 	}
 }
 
-func TestAuthLoginTFAFailureAfterVerificationDoesNotPublishTicket(t *testing.T) {
+func TestPlainAuthLoginRetiresOnlyPreviousRouteTicketAfterCommit(t *testing.T) {
+	for _, replaceDuringCommit := range []bool{false, true} {
+		name := "retires previous ticket"
+		if replaceDuringCommit {
+			name = "preserves concurrent replacement"
+		}
+		t.Run(name, func(t *testing.T) {
+			totpEnv(t)
+			noTTY(t)
+			t.Setenv("PVE_CLI_HEADERS", "")
+			var posts atomic.Int32
+			mux := http.NewServeMux()
+			mux.HandleFunc("/api2/json/access/ticket", func(w http.ResponseWriter, r *http.Request) {
+				posts.Add(1)
+				_ = r.ParseForm()
+				if r.PostForm.Get("password") != totpPW {
+					http.Error(w, "unexpected password", http.StatusUnauthorized)
+					return
+				}
+				_, _ = w.Write([]byte(`{"data":{"ticket":"PVE:plain","CSRFPreventionToken":"c"}}`))
+			})
+			ts := httptest.NewServer(mux)
+			t.Cleanup(ts.Close)
+
+			cache := auth.NewKeyringTicketCache(keyringService, "pve", ts.URL, totpUser)
+			previous := auth.CachedTicket{User: totpUser, Ticket: "PVE:old-tfa", Issued: time.Now()}
+			cache.Save(previous)
+			newer := auth.CachedTicket{User: totpUser, Ticket: "PVE:newer-from-renewal", Issued: time.Now()}
+			if replaceDuringCommit {
+				previousSave := saveLoginProfileConfig
+				saveLoginProfileConfig = func(path string, f *config.File) error {
+					cache.Save(newer)
+					return previousSave(path, f)
+				}
+				t.Cleanup(func() { saveLoginProfileConfig = previousSave })
+			}
+
+			_, err := runCLI(t, "auth", "login", ts.URL, "--user", totpUser,
+				"--password-ref", "env:PC_TEST_TOTP_PW", "--otp", totpCode,
+				"--profile", "plain", "--insecure")
+			if err != nil {
+				t.Fatalf("plain auth login: %v", err)
+			}
+			if got := posts.Load(); got != 1 {
+				t.Errorf("ticket login requests = %d, want one verified plain-password login", got)
+			}
+			got, ok := cache.Load()
+			if replaceDuringCommit {
+				if !ok || got.Ticket != newer.Ticket {
+					t.Errorf("plain login retired a newer replacement: %+v, loaded=%t", got, ok)
+				}
+			} else if ok {
+				t.Errorf("plain login left the previous TFA ticket loadable: %+v", got)
+			}
+		})
+	}
+}
+
+func TestAuthLoginTFAFailureAfterVerificationPreservesVerifiedTicket(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		fail func(t *testing.T) error
@@ -840,8 +966,11 @@ func TestAuthLoginTFAFailureAfterVerificationDoesNotPublishTicket(t *testing.T) 
 			if got := ts.loginLog(); got != "password,challenge" {
 				t.Fatalf("ticket requests = %q, want successful password and TFA verification", got)
 			}
-			if got, ok := cache.Load(); !ok || got.Ticket != previous.Ticket {
-				t.Errorf("failed post-verification transaction changed prior ticket cache: %+v (loaded=%t)", got, ok)
+			if got, ok := cache.Load(); !ok || got.Ticket != totpTicket {
+				t.Errorf("failed profile transaction did not preserve the verified route ticket: %+v (loaded=%t)", got, ok)
+			}
+			if !strings.Contains(err.Error(), "route-scoped TFA ticket was cached") {
+				t.Errorf("profile transaction error did not mention cached verified ticket: %v", err)
 			}
 			f, err := config.Load(config.DefaultPath())
 			if err != nil {
@@ -1061,8 +1190,8 @@ func TestAuthLoginReloadsHeadersBeforeSaving(t *testing.T) {
 					t.Errorf("missing initial skipped-header warning: %q", stderr)
 				}
 			}
-			if tc.wantCommitError != "" && !strings.Contains(stderr, "login error: "+tc.wantCommitError) {
-				t.Errorf("missing retry-login error for unverified concurrent route: %q", stderr)
+			if tc.wantCommitError != "" && (!strings.Contains(stderr, "login error: ticket verification succeeded and a route-scoped TFA ticket was cached, but the profile commit failed:") || !strings.Contains(stderr, tc.wantCommitError)) {
+				t.Errorf("missing verified-ticket recovery context or retry-login error for unverified concurrent route: %q", stderr)
 			}
 			hasRouteWarning := strings.Contains(stderr, "[pc] warning: the saved header route changed during login")
 			if hasRouteWarning != tc.wantRouteWarn {

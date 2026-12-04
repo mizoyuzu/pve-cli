@@ -28,8 +28,8 @@ const (
 )
 
 // Invalidator is implemented by auth providers that can tell a 401 was caused
-// by a stale persisted credential. Invalidate drops it and reports whether a
-// retry with fresh credentials makes sense.
+// by a stale persisted credential. Invalidate retires that exact cached ticket
+// and reports whether a retry with fresh credentials makes sense.
 type Invalidator interface {
 	Invalidate() bool
 }
@@ -167,13 +167,21 @@ func NewTicket(baseURL, user, password string, client *http.Client) (*TicketProv
 	if client == nil {
 		// Not http.DefaultClient: it follows redirects, and a 307/308 would
 		// replay the password body to the redirect target.
-		client = &http.Client{
-			Timeout: 30 * time.Second,
-			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-				return errors.New("ticket login: refusing to follow redirect")
-			},
-		}
+		client = &http.Client{Timeout: 30 * time.Second}
 	}
+	// Intercept redirects at the RoundTripper boundary, before net/http parses
+	// Location. A malformed Location can otherwise appear verbatim in the error
+	// returned by Client.Do, including sensitive query parameters.
+	clientCopy := *client
+	baseTransport := clientCopy.Transport
+	if baseTransport == nil {
+		baseTransport = http.DefaultTransport
+	}
+	clientCopy.Transport = refusingTicketRedirectRoundTripper{base: baseTransport}
+	clientCopy.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+		return ErrTicketRedirectRefused
+	}
+	client = &clientCopy
 	return &TicketProvider{
 		baseURL:  base,
 		user:     user,
@@ -211,9 +219,9 @@ func (t *TicketProvider) Refresh(ctx context.Context) error {
 
 // Invalidate handles a 401: if the ticket in use was adopted from the
 // persisted cache and no request has succeeded with it yet, it is stale (e.g.
-// the server's auth key changed). Drop it from memory, stop consulting the
-// cache for this provider, and report true so the caller retries once. The
-// persistent entry is left alone: a Load-then-Delete can erase a newer ticket
+// the server's auth key changed). Mark that exact ticket as rejected, drop it
+// from memory, stop consulting the cache for this provider, and report true so
+// the caller retries once. A per-ticket marker cannot erase a newer replacement
 // published by a concurrent renewal.
 func (t *TicketProvider) Invalidate() bool {
 	t.mu.Lock()
@@ -221,6 +229,7 @@ func (t *TicketProvider) Invalidate() bool {
 	if !t.fromCache {
 		return false
 	}
+	rejectCachedTicket(t.Cache, t.ticket)
 	t.clear()
 	t.skipCache = true
 	return true
@@ -307,7 +316,12 @@ func (t *TicketProvider) login(ctx context.Context, useCache bool) error {
 					adopt() // transient failure: the cached ticket is still valid
 					return nil
 				}
+				rejectCachedTicket(t.Cache, c.Ticket)
 				t.tfaChain = false
+			case age >= ticketLifetime:
+				// An idle ticket past its known lifetime is just as unusable as
+				// a server-rejected one. Retire only this ticket, not the slot.
+				rejectCachedTicket(t.Cache, c.Ticket)
 			}
 		}
 	}
@@ -364,6 +378,32 @@ func rejected(err error) bool {
 }
 
 var errRenewChallenge = errors.New("renewal answered with a TFA challenge")
+
+// ErrTicketRedirectRefused indicates that the credential endpoint responded
+// with a redirect. It intentionally carries no Location value, which may
+// contain credentials or other sensitive query parameters.
+var ErrTicketRedirectRefused = errors.New("ticket login: refusing to follow redirect")
+
+type refusingTicketRedirectRoundTripper struct {
+	base http.RoundTripper
+}
+
+func (t refusingTicketRedirectRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.base.RoundTrip(req)
+	if err != nil {
+		return resp, err
+	}
+	switch resp.StatusCode {
+	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther,
+		http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+		if resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		return nil, ErrTicketRedirectRefused
+	default:
+		return resp, nil
+	}
+}
 
 // renew trades a still-valid ticket for a fresh one (no TFA involved) and,
 // for a TFA-derived ticket, persists the result. Caller holds t.mu.
@@ -436,6 +476,12 @@ func (t *TicketProvider) save() {
 	t.Cache.Save(c)
 }
 
+func rejectCachedTicket(cache TicketCache, ticket string) {
+	if rejector, ok := cache.(TicketRejector); ok {
+		rejector.Reject(ticket)
+	}
+}
+
 // post issues one POST /access/ticket. Errors carry nothing the server sent
 // back (message, per-field errors, body) and never the form values (password,
 // ticket, or TFA code): a server reflecting a submitted value can't leak it.
@@ -449,6 +495,14 @@ func (t *TicketProvider) post(ctx context.Context, form url.Values) (ticketResul
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	resp, err := t.client.Do(req)
 	if err != nil {
+		if resp != nil {
+			if resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			if resp.StatusCode >= http.StatusMultipleChoices && resp.StatusCode < http.StatusBadRequest {
+				return res, ErrTicketRedirectRefused
+			}
+		}
 		return res, fmt.Errorf("ticket login: %w", err)
 	}
 	defer resp.Body.Close()

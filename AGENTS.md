@@ -152,9 +152,13 @@ acquisition share it: a `NeedTFA` / `…:!tfa!` challenge is answered with
 the `otpPrompter` TTY seam, else a KindAuth error, exit 2). The TFA-confirmed
 ticket is cached in the keyring (`ticket:<provider>:<user>@<server>`) and renewed with the
 ticket as password (no re-prompt); it is never written to the config file.
-During `auth login`, a verified TFA ticket stays in memory until the profile
-commit succeeds, so failed config saves do not publish it or replace an older
-cached ticket.
+Header-routed ticket keys use the canonical config endpoint identity and a
+versioned, length-prefixed digest. Rejected cached tickets get per-ticket
+keyring markers (hashes only, never raw tickets), so retiring one cannot erase a
+concurrent replacement. During `auth login`, publish a TFA ticket only after
+server verification, but before profile commit: if the later commit fails, the
+verified session remains available only for its exact route and the error must
+say so. Never cache an unverified route or expose credentials on lookup errors.
 Login failures are `*protocol.APIError`s, which the transport returns without
 retrying, so a bad code is never re-sent or re-prompted.
 

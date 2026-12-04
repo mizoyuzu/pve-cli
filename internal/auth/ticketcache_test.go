@@ -155,6 +155,33 @@ func TestKeyringTicketCacheIsolatesHeaderRoutes(t *testing.T) {
 	}
 }
 
+func TestKeyringTicketCacheRejectsOnlyTheExactTicket(t *testing.T) {
+	keyring.MockInit()
+	cache := NewKeyringTicketCache("svc", "pve", "https://h", "u@pam", "route")
+	cache.Save(CachedTicket{User: "u@pam", Ticket: "T1"})
+	cache.Reject("T1")
+	if _, ok := cache.Load(); ok {
+		t.Fatal("a ticket rejected in an earlier process was loaded")
+	}
+	account := cache.rejectionAccount("T1")
+	if strings.Contains(account, "T1") || !strings.HasPrefix(account, "ticket-rejected:v1:") {
+		t.Fatalf("rejection marker account exposes or misnames the ticket: %q", account)
+	}
+	if got, err := keyring.Get(ticketRejectionService, account); err != nil || got != "rejected" {
+		t.Fatalf("rejection marker = %q, %v", got, err)
+	}
+
+	// A replacement occupies the same route slot but has its own marker identity.
+	cache.Save(CachedTicket{User: "u@pam", Ticket: "T2"})
+	if got, ok := cache.Load(); !ok || got.Ticket != "T2" {
+		t.Fatalf("saving T2 after rejecting T1 must leave T2 loadable: %+v, %t", got, ok)
+	}
+	cache.Save(CachedTicket{User: "u@pam", Ticket: "T1"})
+	if _, ok := cache.Load(); ok {
+		t.Fatal("the exact rejected ticket became loadable after a later save")
+	}
+}
+
 func TestCachedTicketCookieListUsesProviderName(t *testing.T) {
 	c := CachedTicket{Ticket: "T"}
 	if got := c.cookieList(CookieNameFor("pbs")); got[0].Name != "PBSAuthCookie" {

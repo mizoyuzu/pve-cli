@@ -82,7 +82,7 @@ func VerifyTicketLogin(ctx context.Context, options TicketVerificationOptions) (
 	cache := &stagedTicketCache{}
 	ticket.Cache = cache
 	if err := ticket.Refresh(ctx); err != nil {
-		if errors.Is(err, transport.ErrRedirectRefused) {
+		if errors.Is(err, transport.ErrRedirectRefused) || errors.Is(err, auth.ErrTicketRedirectRefused) {
 			return result, transport.ErrRedirectRefused
 		}
 		return result, err

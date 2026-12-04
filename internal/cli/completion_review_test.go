@@ -150,6 +150,8 @@ func fingerprintOf(srv *httptest.Server) string {
 // contacted (it would send credentials without the §4 warning).
 func TestCompleteNeverPrints(t *testing.T) {
 	isolateCache(t)
+	t.Setenv("PVE_CLI_INSECURE", "")
+	t.Setenv("PVE_CLI_TLS_FINGERPRINT", "")
 	var hits int32
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api2/json/cluster/resources", func(w http.ResponseWriter, r *http.Request) {

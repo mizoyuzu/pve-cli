@@ -632,6 +632,9 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 			warnedHeadersMismatch := false
 			var ticketVerification ticketVerificationResult
 			var ticketVerificationInitialCommittedRoute, ticketVerificationEffectiveRoute loginHeaderRoute
+			var ticketCache *pveauth.KeyringTicketCache
+			var previousRouteTicket *pveauth.CachedTicket
+			ticketCached := false
 			if auth.Type == "ticket" {
 				existing := f.Profiles[profile]
 				profileHeaders := existing.Headers
@@ -650,9 +653,23 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 				}
 				ticketVerificationInitialCommittedRoute = newLoginHeaderRoute(provider, server, normalizedProfileHeaders)
 				ticketVerificationEffectiveRoute = newLoginHeaderRoute(provider, server, headers)
+				ticketCache = pveauth.NewKeyringTicketCache(keyringService, provider, server, user, ticketVerificationEffectiveRoute.headersFingerprint)
+				if cached, ok := ticketCache.Load(); ok && cached.User == user && cached.Ticket != "" {
+					previous := cached
+					previousRouteTicket = &previous
+				}
 				ticketVerification, err = verifyTicketLogin(cmd.Context(), path, profile, provider, server, user, cred, otp, otpRef, fingerprint, insecure, headers)
 				if err != nil {
 					return err
+				}
+				// Verification consumes recovery codes and may have created the
+				// only usable session. Publish the confirmed ticket under precisely
+				// the route that was verified before attempting the profile commit.
+				if ticketVerification.Verified && ticketVerification.TFA && ticketVerification.StagedTicket != nil {
+					ticketCache.Save(*ticketVerification.StagedTicket)
+					if cached, ok := ticketCache.Load(); ok && cached.User == user && cached.Ticket == ticketVerification.StagedTicket.Ticket {
+						ticketCached = true
+					}
 				}
 			}
 
@@ -723,14 +740,21 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 				return nil
 			})
 			if err != nil {
+				if ticketVerification.Verified && ticketVerification.TFA {
+					if ticketCached {
+						return fmt.Errorf("ticket verification succeeded and a route-scoped TFA ticket was cached, but the profile commit failed: %w", err)
+					}
+					return fmt.Errorf("ticket verification succeeded, but the profile commit failed and the route-scoped TFA ticket could not be cached: %w", err)
+				}
 				return err
 			}
+			if ticketVerification.Verified && !ticketVerification.TFA && previousRouteTicket != nil {
+				// Retire only the exact ticket observed before this login. A
+				// concurrent renewal may have replaced the cache slot since then.
+				ticketCache.Reject(previousRouteTicket.Ticket)
+			}
 			if ticketVerification.TFA {
-				cache := pveauth.NewKeyringTicketCache(keyringService, provider, server, user, ticketVerificationEffectiveRoute.headersFingerprint)
-				if ticketVerification.StagedTicket != nil {
-					cache.Save(*ticketVerification.StagedTicket)
-				}
-				if cached, ok := cache.Load(); ok && cached.User == user && ticketVerification.StagedTicket != nil && cached.Ticket == ticketVerification.StagedTicket.Ticket {
+				if ticketCached {
 					fmt.Fprintln(stderrWriter(), "[pc] two-factor login OK; ticket cached in the keyring (renewed while in use; re-run with --otp after ~2h idle)")
 				} else {
 					fmt.Fprintln(stderrWriter(), "[pc] two-factor login OK, but no keyring is available to cache the ticket; each command will need PVE_CLI_OTP or a terminal prompt")
