@@ -3,11 +3,10 @@ package cli
 import (
 	"bufio"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net/url"
 	"os"
 	"sort"
@@ -546,9 +545,12 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 
 			warnedHeadersMismatch := false
 			ticketVerificationHappened := false
-			var ticketVerificationHeadersFingerprint string
+			var ticketVerificationSavedHeadersFingerprint string
+			var ticketVerificationEffectiveHeadersFingerprint string
+			var ticketVerificationProfileHeadersFingerprint string
 			if auth.Type == "ticket" {
 				existing := f.Profiles[profile]
+				ticketVerificationSavedHeadersFingerprint = config.HeadersFingerprint(existing.Headers)
 				profileHeaders := existing.Headers
 				if len(profileHeaders) > 0 && !config.HeadersMatch(existing, provider, server) {
 					warnProfileHeadersSkipped(profile, profileHeadersEndpoint(existing), server)
@@ -559,7 +561,12 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 				if err != nil {
 					return err
 				}
-				ticketVerificationHeadersFingerprint = config.HeadersFingerprint(profileHeaders)
+				normalizedProfileHeaders, err := config.NormalizeHeaders(profileHeaders, fmt.Sprintf("profile %q headers", profile))
+				if err != nil {
+					return err
+				}
+				ticketVerificationEffectiveHeadersFingerprint = config.HeadersFingerprint(headers)
+				ticketVerificationProfileHeadersFingerprint = config.HeadersFingerprint(normalizedProfileHeaders)
 				verified, err := verifyTicketLogin(cmd.Context(), provider, server, user, cred, otp, otpRef, fingerprint, insecure, headers)
 				if err != nil {
 					return err
@@ -597,14 +604,15 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 					preservedHeadersServer = normalizedHeaderEndpoint(provider, server)
 				}
 			}
-			if ticketVerificationHappened && config.HeadersFingerprint(preservedHeaders) != ticketVerificationHeadersFingerprint {
-				fmt.Fprintf(stderrWriter(), "[pc] warning: the saved header route changed during login; ticket verification applied to the previous route; re-run `pc auth login` to verify the current route\n")
+			if ticketVerificationHappened {
+				if config.HeadersFingerprint(existing.Headers) != ticketVerificationSavedHeadersFingerprint {
+					fmt.Fprintf(stderrWriter(), "[pc] warning: the saved header route changed during login; ticket verification applied to the previous route; re-run `pc auth login` to verify the current route\n")
+				} else if ticketVerificationEffectiveHeadersFingerprint != ticketVerificationProfileHeadersFingerprint {
+					fmt.Fprintf(stderrWriter(), "[pc] warning: ticket verification used custom headers from --header/PVE_CLI_HEADERS that are not saved in the profile; later commands without those overrides will use the saved route; re-run `pc auth login` without those overrides to verify the saved route\n")
+				}
 			}
 
-			stagedKeyringAccount, err := newLoginKeyringAccount(profile)
-			if err != nil {
-				return fmt.Errorf("generate unique keyring account: %w", err)
-			}
+			stagedKeyringAccount := nextLoginKeyringAccount(f, profile)
 			credentialStoredInKeyring := false
 			if keyringSetErr := keyring.Set(keyringService, stagedKeyringAccount, cred); keyringSetErr != nil {
 				fmt.Fprintf(os.Stderr, "[pc] keyring unavailable (%v); storing credential in config file\n", keyringSetErr)
@@ -686,12 +694,55 @@ func profileHeadersEndpoint(profile config.Profile) string {
 	return profile.Server
 }
 
-func newLoginKeyringAccount(profile string) (string, error) {
-	var random [16]byte
-	if _, err := rand.Read(random[:]); err != nil {
-		return "", err
+func nextLoginKeyringAccount(f *config.File, profile string) string {
+	nextGeneration := big.NewInt(1)
+	if f != nil {
+		const keyringPrefix = "keyring://" + keyringService + "/"
+		profileSecretRef := f.Profiles[profile].Auth.SecretRef
+		if strings.HasPrefix(profileSecretRef, keyringPrefix) {
+			account := strings.TrimPrefix(profileSecretRef, keyringPrefix)
+			generationPrefix := profile + ":"
+			if strings.HasPrefix(account, generationPrefix) {
+				generation := strings.TrimPrefix(account, generationPrefix)
+				if isDecimalGeneration(generation) {
+					if currentGeneration, ok := new(big.Int).SetString(generation, 10); ok {
+						nextGeneration.Add(currentGeneration, big.NewInt(1))
+					}
+				}
+			}
+		}
 	}
-	return fmt.Sprintf("%s:%d-%s", profile, time.Now().UnixNano(), hex.EncodeToString(random[:])), nil
+
+	one := big.NewInt(1)
+	for {
+		account := profile + ":" + nextGeneration.String()
+		secretRef := "keyring://" + keyringService + "/" + account
+		referenced := false
+		if f != nil {
+			for _, p := range f.Profiles {
+				if p.Auth.SecretRef == secretRef {
+					referenced = true
+					break
+				}
+			}
+		}
+		if !referenced {
+			return account
+		}
+		nextGeneration.Add(nextGeneration, one)
+	}
+}
+
+func isDecimalGeneration(generation string) bool {
+	if generation == "" {
+		return false
+	}
+	for _, digit := range generation {
+		if digit < '0' || digit > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // verifyTicketLogin performs a ticket login at `auth login` time when a

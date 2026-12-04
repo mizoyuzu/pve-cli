@@ -176,6 +176,60 @@ func TestAuthLoginWritesProfileAndKeyring(t *testing.T) {
 	}
 }
 
+func TestNextLoginKeyringAccountUsesNextUnreferencedGeneration(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		profiles map[string]config.Profile
+		want     string
+	}{
+		{name: "no current reference", profiles: map[string]config.Profile{}, want: "lab:1"},
+		{name: "next generation", profiles: map[string]config.Profile{
+			"lab": {Auth: config.AuthConfig{SecretRef: "keyring://pve-cli/lab:4"}},
+		}, want: "lab:5"},
+		{name: "legacy reference", profiles: map[string]config.Profile{
+			"lab": {Auth: config.AuthConfig{SecretRef: "keyring://pve-cli/lab"}},
+		}, want: "lab:1"},
+		{name: "random-style legacy reference", profiles: map[string]config.Profile{
+			"lab": {Auth: config.AuthConfig{SecretRef: "keyring://pve-cli/lab:123-abc"}},
+		}, want: "lab:1"},
+		{name: "candidate referenced by another profile", profiles: map[string]config.Profile{
+			"lab":   {Auth: config.AuthConfig{SecretRef: "keyring://pve-cli/lab:4"}},
+			"other": {Auth: config.AuthConfig{SecretRef: "keyring://pve-cli/lab:5"}},
+		}, want: "lab:6"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &config.File{Profiles: tc.profiles}
+			if got := nextLoginKeyringAccount(f, "lab"); got != tc.want {
+				t.Errorf("nextLoginKeyringAccount() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestAuthLoginReclaimsUnreferencedKeyringGeneration(t *testing.T) {
+	keyring.MockInit()
+	path := withTempConfig(t)
+	if err := keyring.Set(keyringService, "lab:1", "abandoned-credential"); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := runCLI(t, "auth", "login", "https://pve1:8006", "--token-id", "svc@pve!cli",
+		"--token-secret", "new-credential", "--profile", "lab", "--fingerprint", "sha256:AB"); err != nil {
+		t.Fatalf("auth login: %v", err)
+	}
+
+	f, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := f.Profiles["lab"].Auth.SecretRef; got != "keyring://pve-cli/lab:1" {
+		t.Fatalf("secret_ref = %q, want keyring://pve-cli/lab:1", got)
+	}
+	if got, err := keyring.Get(keyringService, "lab:1"); err != nil || got != "new-credential" {
+		t.Errorf("reclaimed keyring entry = %q, %v; want new-credential", got, err)
+	}
+}
+
 func TestAuthLoginKeepsPreviousKeyringEntry(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

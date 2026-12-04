@@ -319,9 +319,38 @@ func normalizeServer(provider, server string) (string, bool) {
 	} else {
 		u.Host = host
 	}
-	u.Path = strings.TrimRight(u.Path, "/")
-	u.RawPath = ""
+	escapedPath := canonicalizeEscapedPath(u.EscapedPath())
+	escapedPath = strings.TrimRight(escapedPath, "/")
+	path, err := url.PathUnescape(escapedPath)
+	if err != nil {
+		return "", false
+	}
+	u.Path = path
+	defaultEscapedPath := (&url.URL{Path: path}).EscapedPath()
+	if escapedPath != defaultEscapedPath {
+		u.RawPath = escapedPath
+	} else {
+		u.RawPath = ""
+	}
 	return u.String(), true
+}
+
+// canonicalizeEscapedPath normalizes the hex digits of valid percent escapes
+// without decoding reserved characters such as an encoded path separator.
+func canonicalizeEscapedPath(path string) string {
+	canonical := []byte(path)
+	for i := 0; i+2 < len(canonical); i++ {
+		if canonical[i] != '%' {
+			continue
+		}
+		for _, index := range []int{i + 1, i + 2} {
+			if canonical[index] >= 'a' && canonical[index] <= 'f' {
+				canonical[index] -= 'a' - 'A'
+			}
+		}
+		i += 2
+	}
+	return string(canonical)
 }
 
 func warnProfileHeadersSkipped(w io.Writer, profile, headersServer, effectiveServer string) {

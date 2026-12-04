@@ -303,6 +303,22 @@ func TestSameServerNormalizesDefaultPortAndTrailingSlash(t *testing.T) {
 	}
 }
 
+func TestSameServerPreservesEncodedPathSeparators(t *testing.T) {
+	for _, tc := range []struct {
+		a, b string
+		want bool
+	}{
+		{"https://h/a%2Fb", "https://h/a%2Fb/", true},
+		{"https://h/a%2Fb", "https://h/a/b", false},
+		{"https://h/a%2fb", "https://h/a%2Fb", true},
+		{"https://H/a%2fb", "https://h:443/a%2Fb/", true},
+	} {
+		if got := SameServer("pve", tc.a, tc.b); got != tc.want {
+			t.Errorf("SameServer(%q, %q) = %t, want %t", tc.a, tc.b, got, tc.want)
+		}
+	}
+}
+
 func TestSameServerEndpointUsesEachProvidersDefaults(t *testing.T) {
 	for _, tc := range []struct {
 		providerA, serverA, providerB, serverB string

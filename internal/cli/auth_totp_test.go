@@ -566,7 +566,63 @@ func TestAuthLoginReloadsHeadersBeforeSaving(t *testing.T) {
 			if hasRouteWarning != tc.wantRouteWarn {
 				t.Errorf("route warning presence = %t, want %t; stderr=%q", hasRouteWarning, tc.wantRouteWarn, result.stderr)
 			}
+			if strings.Contains(result.stderr, "ticket verification used custom headers") {
+				t.Errorf("unexpected unsaved-override warning without overrides: %q", result.stderr)
+			}
 		})
+	}
+}
+
+func TestAuthLoginWarnsWhenTicketVerificationUsesUnsavedHeaderOverride(t *testing.T) {
+	totpEnv(t)
+	noTTY(t)
+	t.Setenv("PVE_CLI_HEADERS", "")
+	ts := newTOTPServer(t)
+	path := config.DefaultPath()
+	if err := config.Save(path, &config.File{Profiles: map[string]config.Profile{
+		"tfa": {
+			Provider: "pve", Server: ts.URL,
+			Auth:    config.AuthConfig{Type: "ticket", User: totpUser},
+			Headers: config.Headers{"X-Login-Route": "saved-route"},
+		},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	args := append([]string{"--header", "X-Login-Route: flag-route"}, totpLogin(ts, "--otp", totpCode,
+		"--fingerprint", "sha256:"+strings.Repeat("ab", 32))...)
+	var loginErr error
+	stderr := captureStderr(t, func() { _, loginErr = runCLI(t, args...) })
+	if loginErr != nil {
+		t.Fatalf("auth login: %v (stderr %q)", loginErr, stderr)
+	}
+	if !strings.Contains(stderr, "ticket verification used custom headers") ||
+		!strings.Contains(stderr, "--header/PVE_CLI_HEADERS") ||
+		!strings.Contains(stderr, "not saved in the profile") ||
+		!strings.Contains(stderr, "without those overrides") {
+		t.Errorf("stderr missing unsaved-override guidance: %q", stderr)
+	}
+	if strings.Contains(stderr, "saved header route changed during login") {
+		t.Errorf("unsaved override was misreported as a concurrent config change: %q", stderr)
+	}
+
+	ts.mu.Lock()
+	if len(ts.headers) != 2 {
+		t.Errorf("ticket verification requests = %d, want 2; headers=%v", len(ts.headers), ts.headers)
+	}
+	for i, got := range ts.headers {
+		if got != "flag-route" {
+			t.Errorf("ticket verification request %d header = %q, want flag-route", i+1, got)
+		}
+	}
+	ts.mu.Unlock()
+
+	f, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := f.Profiles["tfa"].Headers["X-Login-Route"]; got != "saved-route" {
+		t.Errorf("saved profile route = %q, want saved-route", got)
 	}
 }
 

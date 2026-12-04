@@ -83,6 +83,35 @@ func TestSetValueKeepsHeadersWhenProfileServerIsSemanticallySame(t *testing.T) {
 	}
 }
 
+func TestSetValueClearsHeadersWhenEncodedPathSeparatorChanges(t *testing.T) {
+	for _, tc := range []struct {
+		name, oldServer, newServer string
+	}{
+		{name: "encoded to literal", oldServer: "https://h/a%2Fb", newServer: "https://h/a/b"},
+		{name: "literal to encoded", oldServer: "https://h/a/b", newServer: "https://h/a%2Fb"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			writeProfileWithHeaders(t, path, tc.oldServer, "pve")
+
+			cleared, err := SetValue(path, "profiles.home.server", tc.newServer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !cleared {
+				t.Fatal("SetValue reported no cleared headers after the endpoint route changed")
+			}
+			f, err := Load(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := f.Profiles["home"].Headers; len(got) != 0 {
+				t.Errorf("headers after route change = %#v, want none", got)
+			}
+		})
+	}
+}
+
 func TestSetValueClearsHeadersWhenProviderChangeChangesEndpoint(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	writeProfileWithHeaders(t, path, "https://pbs.example", "pbs")

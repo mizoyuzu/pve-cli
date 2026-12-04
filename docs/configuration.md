@@ -142,11 +142,14 @@ new header to the profile's current normalized endpoint.
 
 ## Authentication
 
-Each `pc auth login` stores a keyring credential under a unique per-login
-account and points the saved profile at that staged entry. This avoids
-overwriting a credential that another profile or concurrent login still uses.
-Prior keyring entries are left in place; failed config saves remove only the
-newly staged entry.
+Each `pc auth login` stores a keyring credential under the next generation
+account (`<profile>:<n>`, for example `lab:1`) and points the saved profile at
+that entry. Accounts referenced by any profile are skipped, and a committed
+generation is never overwritten: the next login advances to the following
+number. If a login is interrupted after writing the keyring but before saving
+the config, the next login reuses that same unreferenced generation and
+reclaims the abandoned entry. Previously committed entries are left in place;
+failed config saves remove only the newly staged entry.
 
 ### API token (recommended)
 
@@ -191,6 +194,10 @@ and without a terminal, login stays offline, as for non-TFA users.
 If profile headers change while ticket verification is in progress, login keeps
 the reloaded headers but warns that verification applied to the previous route;
 re-run `pc auth login` to verify the current route.
+If `--header` or `PVE_CLI_HEADERS` changes the route used for ticket verification,
+login warns that those headers are not saved in the profile. Later commands
+without those overrides use the saved profile route; re-run `pc auth login`
+without the overrides to verify that saved route.
 
 The password alone can't produce a ticket for a TFA user, so the TFA-confirmed
 ticket is cached in the OS keyring (entry `ticket:<provider>:<user>@<server>` under the
