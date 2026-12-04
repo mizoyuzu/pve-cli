@@ -801,14 +801,23 @@ func TestAuthLoginRestoresPreviousCredentialWhenConfigSaveFails(t *testing.T) {
 	saveLoginProfileConfig = func(string, *config.File) error { return fmt.Errorf("injected config save failure") }
 	t.Cleanup(func() { saveLoginProfileConfig = previousSave })
 
+	var requestMu sync.Mutex
+	var requestKinds []string
+	recordRequestKind := func(kind string) {
+		requestMu.Lock()
+		defer requestMu.Unlock()
+		requestKinds = append(requestKinds, kind)
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api2/json/access/ticket", func(w http.ResponseWriter, r *http.Request) {
 		_ = r.ParseForm()
 		switch {
 		case r.PostForm.Get("password") == totpPW:
 			_, _ = w.Write([]byte(`{"data":{"username":"ops@pve","ticket":"PVE:!tfa!challenge:6560A2B1::s","NeedTFA":1}}`))
+			recordRequestKind("password")
 		case r.PostForm.Get("tfa-challenge") != "" && r.PostForm.Get("password") == "totp:"+totpCode:
 			_, _ = w.Write([]byte(`{"data":{"username":"ops@pve","ticket":"PVE:ops@pve:6560A2B1::full","CSRFPreventionToken":"c"}}`))
+			recordRequestKind("challenge")
 		default:
 			http.Error(w, "authentication failure", http.StatusUnauthorized)
 		}
@@ -831,6 +840,21 @@ func TestAuthLoginRestoresPreviousCredentialWhenConfigSaveFails(t *testing.T) {
 		"--otp", totpCode, "--profile", "lab", "--fingerprint", "sha256:"+strings.Repeat("ab", 32))
 	if err == nil || !strings.Contains(err.Error(), "injected config save failure") {
 		t.Fatalf("auth login should fail when config cannot be saved, got %v", err)
+	}
+	requestMu.Lock()
+	gotRequestKinds := append([]string(nil), requestKinds...)
+	requestMu.Unlock()
+	passwordRequests, challengeRequests := 0, 0
+	for _, kind := range gotRequestKinds {
+		switch kind {
+		case "password":
+			passwordRequests++
+		case "challenge":
+			challengeRequests++
+		}
+	}
+	if passwordRequests != 1 || challengeRequests != 1 {
+		t.Fatalf("completed ticket requests = %v, want exactly one password and one TFA challenge request", gotRequestKinds)
 	}
 	if got, getErr := keyring.Get(keyringService, "lab"); getErr != nil || got != "old-password" {
 		t.Errorf("keyring credential after failed save = %q, %v; want old-password", got, getErr)
