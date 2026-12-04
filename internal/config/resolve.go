@@ -310,7 +310,10 @@ func normalizeServer(provider, server string) (string, bool) {
 		return "", false
 	}
 	u.Scheme = strings.ToLower(u.Scheme)
-	host := strings.ToLower(u.Hostname())
+	host, ok := normalizeEndpointHost(u.Hostname())
+	if !ok {
+		return "", false
+	}
 	port := u.Port()
 	provider = strings.ToLower(strings.TrimSpace(provider))
 	if provider == "" {
@@ -353,6 +356,40 @@ func normalizeServer(provider, server string) (string, bool) {
 		u.RawPath = ""
 	}
 	return u.String(), true
+}
+
+// normalizeEndpointHost canonicalizes ASCII DNS names and IP literals. HTTP
+// dialers may IDNA-map Unicode DNS names, so comparing Unicode code points
+// directly could disagree with the host actually dialed; reject non-ASCII DNS
+// names rather than risk binding headers to the wrong host.
+// IPv6 addresses are canonicalized without changing their zone identifier:
+// interface names are case-sensitive on some systems and part of the dial target.
+func normalizeEndpointHost(host string) (string, bool) {
+	if strings.Contains(host, ":") {
+		address, zone, hasZone := strings.Cut(host, "%")
+		ip := net.ParseIP(address)
+		if ip == nil || (hasZone && zone == "") {
+			return "", false
+		}
+		normalized := ip.String()
+		if hasZone {
+			normalized += "%" + zone
+		}
+		return normalized, true
+	}
+	if host == "" || !isASCIIHost(host) {
+		return "", false
+	}
+	return strings.ToLower(host), true
+}
+
+func isASCIIHost(host string) bool {
+	for i := 0; i < len(host); i++ {
+		if host[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
 }
 
 // canonicalizeEscapedPath normalizes the hex digits of valid percent escapes

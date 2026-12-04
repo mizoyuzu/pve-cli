@@ -379,6 +379,27 @@ func TestSameServerNormalizesDefaultPortAndTrailingSlash(t *testing.T) {
 	}
 }
 
+func TestSameServerNormalizesIPv6ZonesAndIDNAHostsSafely(t *testing.T) {
+	if SameServer("pve", "https://[FE80::A%25LAN]:8006", "https://[fe80::a%25lan]:8006") {
+		t.Error("IPv6 zone identifiers with different casing must not match")
+	}
+	if !SameServer("pve", "https://[FE80::A%25LAN]:8006", "https://[fe80::a%25LAN]:8006") {
+		t.Error("IPv6 address casing should normalize while preserving the same zone")
+	}
+	if SameServer("pve", "https://İ.example", "https://i.example") {
+		t.Error("Unicode İ.example must not collide with ASCII i.example")
+	}
+	if SameServer("pve", "https://bücher.example", "https://xn--bcher-kva.example:443") {
+		t.Error("Unicode and IDNA ASCII host forms must fail closed when the Unicode form is not normalized")
+	}
+	if _, ok := NormalizeEndpoint("pve", "https://bücher.example"); ok {
+		t.Error("non-ASCII DNS hostname unexpectedly normalized for header matching")
+	}
+	if !SameServer("pve", "https://XN--BCHER-KVA.example", "https://xn--bcher-kva.example:443") {
+		t.Error("ASCII IDNA forms should still match case-insensitively")
+	}
+}
+
 func TestSameServerPreservesEncodedPathSeparators(t *testing.T) {
 	for _, tc := range []struct {
 		a, b string

@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -532,14 +533,54 @@ func TestAuthLoginDoesNotOverwriteCredentialReferencedByAnotherConfig(t *testing
 	}
 }
 
-func TestAuthLoginFallsBackInlineWhenCandidateCheckFails(t *testing.T) {
-	keyring.MockInitWithError(os.ErrPermission)
+func TestAuthLoginAbortsWhenCandidateCheckFails(t *testing.T) {
+	keyring.MockInitWithError(errors.New("keyring lookup unavailable"))
 	t.Cleanup(keyring.MockInit)
 	path := withTempConfig(t)
-	if _, err := runCLI(t, "auth", "login", "https://pve.example:8006",
+	_, err := runCLI(t, "auth", "login", "https://pve.example:8006",
 		"--token-id", "svc@pve!cli", "--token-secret", "inline-secret",
-		"--fingerprint", "sha256:AB", "--profile", "lab"); err != nil {
-		t.Fatalf("auth login with unreadable keyring: %v", err)
+		"--fingerprint", "sha256:AB", "--profile", "lab")
+	if err == nil || !strings.Contains(err.Error(), "inspect keyring") {
+		t.Fatalf("auth login with unreadable candidate lookup error = %v, want abort", err)
+	}
+	if strings.Contains(err.Error(), "inline-secret") {
+		t.Errorf("keyring lookup error exposed the credential: %v", err)
+	}
+	if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
+		t.Errorf("candidate lookup failure wrote config (stat error %v)", statErr)
+	}
+}
+
+func TestAuthLoginFallsBackInlineWhenCredentialSetFailsAfterCandidateCheck(t *testing.T) {
+	keyring.MockInit()
+	t.Cleanup(keyring.MockInit)
+	path := withTempConfig(t)
+	previousStore := storeLoginCredential
+	candidateWasAbsent := false
+	storeLoginCredential = func(service, account, _ string) error {
+		if service != keyringCredentialService || account != "lab:1" {
+			t.Errorf("unexpected candidate passed to keyring Set: %s/%s", service, account)
+		}
+		_, lookupErr := keyring.Get(service, account)
+		candidateWasAbsent = errors.Is(lookupErr, keyring.ErrNotFound)
+		return errors.New("keyring Set unavailable")
+	}
+	t.Cleanup(func() { storeLoginCredential = previousStore })
+	var stderr string
+	var loginErr error
+	stderr = captureStderr(t, func() {
+		_, loginErr = runCLI(t, "auth", "login", "https://pve.example:8006",
+			"--token-id", "svc@pve!cli", "--token-secret", "inline-secret",
+			"--fingerprint", "sha256:AB", "--profile", "lab")
+	})
+	if loginErr != nil {
+		t.Fatalf("auth login after confirmed-absent candidate and failed Set: %v", loginErr)
+	}
+	if !candidateWasAbsent {
+		t.Fatal("inline fallback occurred without confirming the candidate account was absent")
+	}
+	if strings.Contains(stderr, "inline-secret") {
+		t.Errorf("keyring Set warning exposed the credential: %q", stderr)
 	}
 	f, err := config.Load(path)
 	if err != nil {
@@ -547,7 +588,7 @@ func TestAuthLoginFallsBackInlineWhenCandidateCheckFails(t *testing.T) {
 	}
 	auth := f.Profiles["lab"].Auth
 	if auth.Secret != "inline-secret" || auth.SecretRef != "" {
-		t.Errorf("auth after unreadable candidate check = %+v, want safe inline-secret fallback", auth)
+		t.Errorf("auth after confirmed-absent candidate Set failure = %+v, want inline fallback", auth)
 	}
 }
 

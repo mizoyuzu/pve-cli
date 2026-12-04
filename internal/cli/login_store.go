@@ -1,12 +1,16 @@
 package cli
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
 	"os/user"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/gofrs/flock"
 	"github.com/zalando/go-keyring"
@@ -15,6 +19,19 @@ import (
 )
 
 type loginProfileUpdate func(*config.File, config.AuthConfig)
+
+const (
+	loginCredentialLockTimeout = 30 * time.Second
+	loginCredentialLockRetry   = 50 * time.Millisecond
+)
+
+// storeLoginCredential is the keyring write seam used to test a failed Set
+// after the candidate account has been confirmed absent.
+var storeLoginCredential = keyring.Set
+
+// currentLoginOSUser is replaced in tests to simulate an unavailable home
+// directory without changing the process-wide OS account.
+var currentLoginOSUser = user.Current
 
 // commitLoginProfile serializes generated keyring credential allocation and the
 // config commit across all pc processes for this OS user, even when they use
@@ -47,18 +64,21 @@ func commitLoginProfileWithSave(
 		// after acquiring the lock. This keeps independent config files from
 		// allocating the same deterministic account concurrently.
 		stagedAccount, accountErr := nextUnusedLoginKeyringAccount(f, profile, readLoginKeyringGeneration(profile))
-		credentialStoredInKeyring := false
 		if accountErr != nil {
-			fmt.Fprintf(stderrWriter(), "[pc] keyring unavailable (%v); storing credential in config file\n", accountErr)
+			// A failed lookup is not evidence that the candidate is unused. Do not
+			// silently downgrade to plaintext config storage in this case.
+			return fmt.Errorf("inspect keyring before storing login credential: %w", accountErr)
+		}
+		credentialStoredInKeyring := false
+		if err := storeLoginCredential(keyringCredentialService, stagedAccount, credential); err != nil {
+			// Don't include the keyring's error text here: it is produced by an
+			// operation that received the credential and should not be trusted to
+			// redact it.
+			fmt.Fprintln(stderrWriter(), "[pc] keyring write failed; storing credential in config file")
 			auth.Secret = credential
 		} else {
-			if err := keyring.Set(keyringCredentialService, stagedAccount, credential); err != nil {
-				fmt.Fprintf(stderrWriter(), "[pc] keyring unavailable (%v); storing credential in config file\n", err)
-				auth.Secret = credential
-			} else {
-				credentialStoredInKeyring = true
-				auth.SecretRef = fmt.Sprintf("keyring://%s/%s", keyringCredentialService, stagedAccount)
-			}
+			credentialStoredInKeyring = true
+			auth.SecretRef = fmt.Sprintf("keyring://%s/%s", keyringCredentialService, stagedAccount)
 		}
 
 		update(f, auth)
@@ -89,45 +109,68 @@ func cleanupStagedLoginCredential(account string, stored bool) {
 }
 
 func withLoginCredentialLock(fn func() error) (retErr error) {
+	return withLoginCredentialLockTimeout(loginCredentialLockTimeout, fn)
+}
+
+func withLoginCredentialLockTimeout(timeout time.Duration, fn func() error) (retErr error) {
 	lockPath, err := loginCredentialLockPath()
 	if err != nil {
 		return err
 	}
 	lock := flock.New(lockPath)
-	if err := lock.Lock(); err != nil {
-		return fmt.Errorf("acquire auth login lock: %w", err)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	acquired, err := lock.TryLockContext(ctx, loginCredentialLockRetry)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return fmt.Errorf("timed out after %s waiting for the busy shared login/config lock; another login or config edit may be in progress, retry the command", timeout)
+		}
+		return fmt.Errorf("acquire shared login/config lock: %w", err)
+	}
+	if !acquired {
+		return fmt.Errorf("timed out after %s waiting for the busy shared login/config lock; another login or config edit may be in progress, retry the command", timeout)
 	}
 	defer func() {
 		if err := lock.Unlock(); retErr == nil && err != nil {
-			retErr = fmt.Errorf("release auth login lock: %w", err)
+			retErr = fmt.Errorf("release shared login/config lock: %w", err)
 		}
 	}()
 	return fn()
 }
 
 func loginCredentialLockPath() (string, error) {
-	current, currentErr := user.Current()
-	home := ""
-	if currentErr == nil && filepath.IsAbs(current.HomeDir) {
-		home = current.HomeDir
+	current, err := currentLoginOSUser()
+	if err != nil {
+		return "", fmt.Errorf("identify OS user for login lock: %w", err)
 	}
-	if home == "" {
-		fallback, fallbackErr := os.UserHomeDir()
-		if fallbackErr == nil && filepath.IsAbs(fallback) {
-			home = fallback
-		} else if currentErr != nil && fallbackErr != nil {
-			return "", fmt.Errorf("locate OS user home for login lock: %w", errors.Join(currentErr, fallbackErr))
-		} else {
-			return "", fmt.Errorf("locate absolute OS user home for login lock")
-		}
+	return loginCredentialLockPathFor(current, os.TempDir())
+}
+
+func loginCredentialLockPathFor(current *user.User, tempDir string) (string, error) {
+	if current == nil || strings.TrimSpace(current.Uid) == "" {
+		return "", fmt.Errorf("identify OS user for login lock: stable user ID is unavailable")
 	}
-	// Use the OS account's home rather than UserConfigDir: XDG_CONFIG_HOME and
-	// PVE_CLI_CONFIG may vary between processes that still share one keyring.
-	lockDir := filepath.Join(home, ".pve-cli")
-	if err := os.MkdirAll(lockDir, 0o700); err != nil {
+	if !filepath.IsAbs(tempDir) {
+		return "", fmt.Errorf("locate absolute system temp directory for login lock")
+	}
+	// The UID (or platform user SID) keeps the path shared by processes using
+	// the same OS keyring without requiring the account home to be writable.
+	userHash := sha256.Sum256([]byte(current.Uid))
+	lockDir := filepath.Join(tempDir, "pve-cli-auth-lock-"+hex.EncodeToString(userHash[:]))
+	if err := os.Mkdir(lockDir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
 		return "", fmt.Errorf("create login lock directory: %w", err)
 	}
-	if err := os.Chmod(lockDir, 0o700); err != nil {
+	info, err := os.Lstat(lockDir)
+	if err != nil {
+		return "", fmt.Errorf("inspect login lock directory: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return "", fmt.Errorf("login lock path is not a private directory")
+	}
+	if err := verifyLoginLockDirectoryOwner(lockDir, info, current.Uid); err != nil {
+		return "", fmt.Errorf("verify login lock directory owner: %w", err)
+	}
+	if err := secureLoginLockDirectory(lockDir, current.Uid); err != nil {
 		return "", fmt.Errorf("secure login lock directory: %w", err)
 	}
 	return filepath.Join(lockDir, "auth-login.lock"), nil

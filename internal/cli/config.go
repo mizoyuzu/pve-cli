@@ -49,6 +49,10 @@ var otpPrompter = func(user string) func() (string, error) {
 // before trust-on-first-use performs any network I/O.
 var probeServerCert = transport.ProbeServerCert
 
+// newTicketVerificationHTTPClient lets tests route the portless effective URL
+// to an httptest listener without changing the endpoint used for header binding.
+var newTicketVerificationHTTPClient = transport.NewHTTPClient
+
 func newConfigCmd(a *app) *cobra.Command {
 	cmd := &cobra.Command{Use: "config", Short: "Manage pve-cli configuration"}
 	cmd.AddCommand(
@@ -467,8 +471,10 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "login <server-url>",
 		Short: "Store a credential (API token or user/password) as a profile",
-		Long: "Writes a profile + context, storing the credential in the OS keyring\n" +
-			"(falling back to the config file if no keyring is available).\n\n" +
+		Long: "Writes a profile + context, storing the credential in the OS keyring.\n" +
+			"If an unused account is confirmed but the keyring write fails, the credential\n" +
+			"is stored inline in the config file; if the account cannot be checked, login\n" +
+			"aborts rather than risking an overwrite or plaintext fallback.\n\n" +
 			"Choose one auth method:\n" +
 			"  --token-id <user@realm!name>   API token (recommended; non-interactive)\n" +
 			"  --user <user@realm>            ticket auth (prompts for the password)\n\n" +
@@ -814,7 +820,7 @@ func verifyTicketLogin(ctx context.Context, provider, server, user, password, ot
 	if otp == "" && prompt == nil {
 		return false, nil
 	}
-	hc, err := transport.NewHTTPClient(transport.TLSConfig{Fingerprint: fingerprint, Insecure: insecure}, 0, config.HeaderFromMap(headers))
+	hc, err := newTicketVerificationHTTPClient(transport.TLSConfig{Fingerprint: fingerprint, Insecure: insecure}, 0, config.HeaderFromMap(headers))
 	if err != nil {
 		return false, err
 	}

@@ -1,9 +1,13 @@
 package cli
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +19,7 @@ import (
 
 	"github.com/ciroiriarte/pve-cli/internal/auth"
 	"github.com/ciroiriarte/pve-cli/internal/config"
+	"github.com/ciroiriarte/pve-cli/internal/transport"
 )
 
 const (
@@ -34,6 +39,14 @@ type totpServer struct {
 }
 
 func newTOTPServer(t *testing.T) *totpServer {
+	return newTOTPServerWithTLS(t, false)
+}
+
+func newTOTPTLSServer(t *testing.T) *totpServer {
+	return newTOTPServerWithTLS(t, true)
+}
+
+func newTOTPServerWithTLS(t *testing.T, useTLS bool) *totpServer {
 	t.Helper()
 	ts := &totpServer{}
 	mux := http.NewServeMux()
@@ -74,9 +87,33 @@ func newTOTPServer(t *testing.T) *totpServer {
 		}
 		w.Write([]byte(`{"data":{"version":"9.1.6","release":"9.1","repoid":"abc"}}`))
 	})
-	ts.Server = httptest.NewServer(mux)
+	if useTLS {
+		ts.Server = httptest.NewTLSServer(mux)
+	} else {
+		ts.Server = httptest.NewServer(mux)
+	}
 	t.Cleanup(ts.Close)
 	return ts
+}
+
+type testHeaderRoundTripper struct {
+	base    http.RoundTripper
+	headers http.Header
+}
+
+func (rt testHeaderRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	clone.Header = req.Header.Clone()
+	for name, values := range rt.headers {
+		for i, value := range values {
+			if i == 0 {
+				clone.Header.Set(name, value)
+			} else {
+				clone.Header.Add(name, value)
+			}
+		}
+	}
+	return rt.base.RoundTrip(clone)
 }
 
 func (ts *totpServer) loginLog() string {
@@ -275,15 +312,44 @@ func TestAuthLoginProviderOverrideVerifiesWithoutDifferentProviderHeaders(t *tes
 	totpEnv(t)
 	noTTY(t)
 	t.Setenv("PVE_CLI_HEADERS", "")
-	ts := newTOTPServer(t)
-	actualURL, err := url.Parse(ts.URL)
-	if err != nil {
-		t.Fatal(err)
+	ts := newTOTPTLSServer(t)
+	const savedPBSURL = "https://same.example"
+	if config.SameServerFor("pbs", savedPBSURL, "pve", savedPBSURL) {
+		t.Fatal("portless PBS and PVE URLs must differ because their default ports differ")
 	}
-	if actualURL.Port() == config.PBSDefaultPort {
-		t.Fatalf("fixture port unexpectedly equals PBS default port %s", config.PBSDefaultPort)
+	serverCert := ts.TLS.Certificates[0].Certificate[0]
+	certHash := sha256.Sum256(serverCert)
+	fingerprint := "sha256:" + hex.EncodeToString(certHash[:])
+	originalHTTPClientFactory := newTicketVerificationHTTPClient
+	var dialMu sync.Mutex
+	var dialedAddresses []string
+	newTicketVerificationHTTPClient = func(tlsConfig transport.TLSConfig, timeout time.Duration, headers ...http.Header) (*http.Client, error) {
+		client, err := originalHTTPClientFactory(tlsConfig, timeout)
+		if err != nil {
+			return nil, err
+		}
+		base, ok := client.Transport.(*http.Transport)
+		if !ok {
+			return nil, fmt.Errorf("ticket verification test transport has unexpected type %T", client.Transport)
+		}
+		routed := base.Clone()
+		routed.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+			dialMu.Lock()
+			dialedAddresses = append(dialedAddresses, address)
+			dialMu.Unlock()
+			if address != "same.example:443" {
+				return nil, fmt.Errorf("ticket verification dial target = %q, want same.example:443", address)
+			}
+			return (&net.Dialer{}).DialContext(ctx, network, ts.Listener.Addr().String())
+		}
+		if len(headers) > 0 && len(headers[0]) > 0 {
+			client.Transport = testHeaderRoundTripper{base: routed, headers: headers[0]}
+		} else {
+			client.Transport = routed
+		}
+		return client, nil
 	}
-	savedPBSURL := actualURL.Scheme + "://" + actualURL.Hostname()
+	t.Cleanup(func() { newTicketVerificationHTTPClient = originalHTTPClientFactory })
 	path := config.DefaultPath()
 	if err := config.Save(path, &config.File{
 		CurrentContext: "tfa",
@@ -301,9 +367,9 @@ func TestAuthLoginProviderOverrideVerifiesWithoutDifferentProviderHeaders(t *tes
 
 	var loginErr error
 	stderr := captureStderr(t, func() {
-		_, loginErr = runCLI(t, "auth", "login", ts.URL, "--provider", "pve",
+		_, loginErr = runCLI(t, "auth", "login", savedPBSURL, "--provider", "pve",
 			"--user", totpUser, "--password-ref", "env:PC_TEST_TOTP_PW", "--profile", "tfa",
-			"--otp", totpCode, "--fingerprint", "sha256:"+strings.Repeat("ab", 32))
+			"--otp", totpCode, "--fingerprint", fingerprint)
 	})
 	if loginErr != nil {
 		t.Fatalf("verified auth login with provider override: %v", loginErr)
@@ -311,8 +377,19 @@ func TestAuthLoginProviderOverrideVerifiesWithoutDifferentProviderHeaders(t *tes
 	if !strings.Contains(stderr, "saved headers") || !strings.Contains(stderr, "were not sent") {
 		t.Errorf("expected a provider-endpoint header warning, got %q", stderr)
 	}
-	if !strings.Contains(stderr, "effective server") || !strings.Contains(stderr, ts.URL) || !strings.Contains(stderr, savedPBSURL) {
+	if !strings.Contains(stderr, "effective server") || !strings.Contains(stderr, savedPBSURL) {
 		t.Errorf("warning did not use the shared wording/endpoints: %q", stderr)
+	}
+	dialMu.Lock()
+	gotDialedAddresses := append([]string(nil), dialedAddresses...)
+	dialMu.Unlock()
+	if len(gotDialedAddresses) == 0 {
+		t.Fatal("ticket verification did not dial the portless PVE endpoint")
+	}
+	for _, address := range gotDialedAddresses {
+		if address != "same.example:443" {
+			t.Errorf("ticket verification dialed %q, want the PVE default port same.example:443", address)
+		}
 	}
 	if got := ts.loginLog(); got != "password,challenge" {
 		t.Fatalf("ticket login requests = %q, want password,challenge", got)

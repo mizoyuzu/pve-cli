@@ -19,7 +19,11 @@ pc auth login https://pve1.example:8006 --user root@pam            # or user/pas
 ```
 
 This prompts for the secret/password, stores it in your OS keyring, writes a
-profile + context, and makes it current. Inspect or edit afterwards:
+profile + context, and makes it current. If login cannot confirm that a
+candidate keyring account is unused, it aborts rather than risking an overwrite
+or silently writing the credential inline. If the candidate is confirmed absent
+but the keyring `Set` fails, login falls back to the config file. Inspect or
+edit afterwards:
 
 ```bash
 pc config view            # secrets redacted
@@ -112,7 +116,9 @@ Persisted profile headers are bound to the endpoint stored independently in
 HTTP/HTTPS ports mean 80/443 for PVE/PDM, and PBS uses 8007. If `--server` or
 `PVE_CLI_SERVER` selects a different server, profile headers are skipped and a
 warning names the endpoint they were saved for; `PVE_CLI_HEADERS` and `--header`
-still apply. This independent binding also protects against an older `pc`
+still apply. ASCII DNS names compare case-insensitively; non-ASCII DNS names
+fail closed for saved-header matching, so use the ASCII/IDNA form consistently
+when binding headers. This independent binding also protects against an older `pc`
 version or other writer changing `server`/`provider` while preserving `headers`:
 the newer binary sees that `headers_server` still names the old endpoint, skips
 those headers, and warns. Changing a profile's server or provider with the
@@ -124,8 +130,13 @@ Older versions of `pc` that predate these fields can rewrite the entire YAML
 file during an unrelated `pc auth login`, discarding `headers` and
 `headers_server` on any profile; those versions also cannot send the routing
 headers. The current binary cannot prevent an already-running older binary from
-doing this. Do not rely on these fields to authenticate against a gateway whose
-default route is unsafe.
+doing this. A stale save by an older binary or an external whole-file editor can
+also restore headers after `pc config header remove` has completed: the advisory
+lock only coordinates current `pc` writers that honor it. After downgrades or
+external edits, verify the selected profile with `pc config header list` and do
+not authenticate through a gateway whose default route is unsafe until its
+headers have been verified. Do not rely on these fields to authenticate against
+an unsafe default route.
 
 Manage the selected profile's persisted headers with:
 
@@ -174,10 +185,15 @@ login is interrupted after writing the credential but before saving the config,
 that generation may remain orphaned and later logins skip it rather than
 overwriting it. Failed config saves remove only the newly staged account.
 Login commits and config read-modify-write commands use a per-user OS advisory
-lock in the OS user's home directory at `.pve-cli/auth-login.lock`, independent
-of XDG and config-file paths, held through keyring writes, config saves,
-rollback, and the high-water update, so concurrent `pc` processes cannot
-overwrite or delete one another's staged credential or config edits.
+lock in a private system-temp namespace keyed by the stable OS user ID, at
+`pve-cli-auth-lock-<user-id-hash>/auth-login.lock`. It is independent of the
+account home, XDG config home, and config-file path, and is held through keyring
+writes, config saves, rollback, and the high-water update. Lock acquisition is
+bounded to 30 seconds; if another login/config edit still holds it, the command
+asks you to retry. This prevents conflicting edits only among current `pc`
+writers that honor the lock; older binaries and external whole-file editors do
+not participate and can still overwrite newer config, including restoring
+removed headers.
 
 ### API token (recommended)
 

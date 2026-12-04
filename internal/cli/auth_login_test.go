@@ -3,7 +3,9 @@ package cli
 import (
 	"errors"
 	"os"
+	"os/user"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -345,6 +347,11 @@ func TestAuthLoginGeneratedCredentialTransactionsSerializeAcrossConfigs(t *testi
 func TestLoginCredentialLockPathIgnoresXDGAndConfigOverrides(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("PVE_CLI_CONFIG", filepath.Join(t.TempDir(), "first.yaml"))
+	badHome := filepath.Join(t.TempDir(), "home-is-not-a-directory")
+	if err := os.WriteFile(badHome, []byte("unwritable home placeholder"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", badHome)
 	first, err := loginCredentialLockPath()
 	if err != nil {
 		t.Fatal(err)
@@ -359,11 +366,112 @@ func TestLoginCredentialLockPathIgnoresXDGAndConfigOverrides(t *testing.T) {
 	if first != second {
 		t.Errorf("login lock path changed with config environment: %q != %q", first, second)
 	}
+	if strings.Contains(first, filepath.Join(".pve-cli", "auth-login.lock")) {
+		t.Errorf("login lock still uses the home-directory path: %q", first)
+	}
+}
+
+func TestLoginCredentialLockIgnoresUnavailableHomeAndUsesPrivateTempDir(t *testing.T) {
+	current, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	badHome := filepath.Join(t.TempDir(), "home-is-a-file")
+	if err := os.WriteFile(badHome, []byte("not a directory"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lockPath, err := loginCredentialLockPathFor(&user.User{Uid: current.Uid, HomeDir: badHome}, t.TempDir())
+	if err != nil {
+		t.Fatalf("lock path with unavailable home: %v", err)
+	}
+	if strings.HasPrefix(lockPath, badHome+string(os.PathSeparator)) {
+		t.Fatalf("lock path depends on unavailable home: %q", lockPath)
+	}
+
+	lock := flock.New(lockPath)
+	acquired, err := lock.TryLock()
+	if err != nil || !acquired {
+		t.Fatalf("acquire lock in private temp namespace: acquired=%t err=%v", acquired, err)
+	}
+	t.Cleanup(func() { _ = lock.Unlock() })
+	if runtime.GOOS != "windows" {
+		for path, want := range map[string]os.FileMode{
+			filepath.Dir(lockPath): 0o700,
+			lockPath:               0o600,
+		} {
+			info, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := info.Mode().Perm(); got != want {
+				t.Errorf("permissions for %s = %04o, want %04o", path, got, want)
+			}
+		}
+	}
+}
+
+func TestLoginCredentialLockWaitIsBoundedAndReleasesCleanly(t *testing.T) {
+	lockPath, err := loginCredentialLockPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	held := flock.New(lockPath)
+	acquired, err := held.TryLock()
+	if err != nil || !acquired {
+		t.Fatalf("hold login/config lock: acquired=%t err=%v", acquired, err)
+	}
+	heldLocked := true
+	defer func() {
+		if heldLocked {
+			_ = held.Unlock()
+		}
+	}()
+
+	called := false
+	err = withLoginCredentialLockTimeout(80*time.Millisecond, func() error {
+		called = true
+		return nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "busy shared login/config lock") || !strings.Contains(err.Error(), "retry the command") {
+		t.Fatalf("lock wait error = %v, want clear retryable busy-lock message", err)
+	}
+	if called {
+		t.Fatal("operation ran without acquiring the login/config lock")
+	}
+	if err := held.Unlock(); err != nil {
+		t.Fatalf("release held lock: %v", err)
+	}
+	heldLocked = false
+	if err := withLoginCredentialLockTimeout(time.Second, func() error {
+		called = true
+		return nil
+	}); err != nil {
+		t.Fatalf("operation after releasing lock: %v", err)
+	}
+	if !called {
+		t.Fatal("operation did not run after the lock was released")
+	}
+	probe := flock.New(lockPath)
+	acquired, err = probe.TryLock()
+	if err != nil || !acquired {
+		t.Fatalf("wrapper did not release acquired lock: acquired=%t err=%v", acquired, err)
+	}
+	if err := probe.Unlock(); err != nil {
+		t.Fatalf("release probe lock: %v", err)
+	}
 }
 
 func TestAuthLoginWithExplicitConfigWhenUserConfigDirUnavailable(t *testing.T) {
-	keyring.MockInitWithError(errors.New("keyring unavailable for test"))
+	keyring.MockInit()
 	t.Cleanup(keyring.MockInit)
+	previousStore := storeLoginCredential
+	storeLoginCredential = func(service, account, secret string) error {
+		if service == keyringCredentialService {
+			return errors.New("keyring write unavailable for test")
+		}
+		return keyring.Set(service, account, secret)
+	}
+	t.Cleanup(func() { storeLoginCredential = previousStore })
 	cfg := filepath.Join(t.TempDir(), "explicit", "config.yaml")
 	t.Setenv("PVE_CLI_CONFIG", cfg)
 	t.Setenv("HOME", "")
@@ -385,5 +493,38 @@ func TestAuthLoginWithExplicitConfigWhenUserConfigDirUnavailable(t *testing.T) {
 	}
 	if got := f.Profiles["explicit"].Auth.Secret; got != "inline-fallback" {
 		t.Errorf("inline fallback secret = %q, want inline-fallback", got)
+	}
+}
+
+func TestAuthLoginWithExplicitConfigWhenAccountHomeIsUnavailable(t *testing.T) {
+	keyring.MockInit()
+	previousCurrentUser := currentLoginOSUser
+	current, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	homeFile := filepath.Join(t.TempDir(), "home-is-not-a-directory")
+	if err := os.WriteFile(homeFile, []byte("not a writable home"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	currentLoginOSUser = func() (*user.User, error) {
+		return &user.User{Uid: current.Uid, Username: current.Username, HomeDir: homeFile}, nil
+	}
+	t.Cleanup(func() { currentLoginOSUser = previousCurrentUser })
+	t.Cleanup(keyring.MockInit)
+	cfg := filepath.Join(t.TempDir(), "explicit", "config.yaml")
+	t.Setenv("PVE_CLI_CONFIG", cfg)
+
+	if _, err := runCLI(t, "auth", "login", "https://pve.example:8006",
+		"--token-id", "svc@pve!cli", "--token-secret", "home-independent-secret",
+		"--fingerprint", "sha256:AB", "--profile", "explicit"); err != nil {
+		t.Fatalf("auth login with writable explicit config and unavailable home: %v", err)
+	}
+	f, err := config.Load(cfg)
+	if err != nil {
+		t.Fatalf("load explicit config: %v", err)
+	}
+	if got := f.Profiles["explicit"].Auth.SecretRef; got == "" {
+		t.Error("explicit config was not saved with a keyring credential reference")
 	}
 }

@@ -134,9 +134,11 @@ each render, so it never affects parsing.
 ### 11. `auth login` supports token and ticket auth via mutually-exclusive flags
 `pc auth login` takes exactly one of `--token-id` (token) or `--user` (ticket,
 prompts for the password). Both paths share the credential-storage logic: the
-secret/password goes to the keyring (inline fallback), the profile records
-`auth.type` accordingly, and the TOFU fingerprint probe runs for both. Verify a
-login with `pc config test-auth`.
+secret/password goes to the keyring (inline fallback only after a candidate
+account was confirmed absent and keyring `Set` failed), the profile records
+`auth.type` accordingly, and the TOFU fingerprint probe runs for both. If the
+candidate lookup fails, login aborts rather than risking an overwrite or
+plaintext fallback. Verify a login with `pc config test-auth`.
 
 TFA (#18) lives in `auth.TicketProvider`, so `auth login` and runtime ticket
 acquisition share it: a `NeedTFA` / `…:!tfa!` challenge is answered with
