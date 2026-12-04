@@ -73,6 +73,9 @@ func New(opt Options) (*Client, error) {
 	if opt.BaseURL == "" {
 		return nil, fmt.Errorf("transport: BaseURL is required")
 	}
+	if auth.URLHasQueryOrFragment(opt.BaseURL) {
+		return nil, fmt.Errorf("transport: BaseURL must not include a query or fragment")
+	}
 	u, err := url.Parse(strings.TrimRight(opt.BaseURL, "/"))
 	if err != nil {
 		return nil, fmt.Errorf("transport: invalid BaseURL: %w", err)

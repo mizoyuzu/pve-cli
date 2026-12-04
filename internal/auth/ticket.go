@@ -51,6 +51,17 @@ func EnsureSecureURL(u *url.URL) error {
 	return nil
 }
 
+// URLHasQueryOrFragment reports whether a server base URL contains a query or
+// fragment. Checking the raw delimiters also catches malformed values and empty
+// query/fragment delimiters that url.Parse doesn't preserve in its fields.
+func URLHasQueryOrFragment(raw string) bool {
+	if strings.ContainsAny(raw, "?#") {
+		return true
+	}
+	u, err := url.Parse(raw)
+	return err == nil && (u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawFragment != "")
+}
+
 // isLoopbackHost reports whether host is a loopback address or "localhost",
 // where plaintext http carries no network-exposure risk (tunnels, tests).
 func isLoopbackHost(host string) bool {
@@ -141,6 +152,9 @@ func NewProviderTicket(provider, service, baseURL, user, password string, client
 func NewTicket(baseURL, user, password string, client *http.Client) (*TicketProvider, error) {
 	if user == "" || password == "" {
 		return nil, fmt.Errorf("ticket auth requires a user and password")
+	}
+	if URLHasQueryOrFragment(baseURL) {
+		return nil, fmt.Errorf("ticket auth: server URL must not include a query or fragment")
 	}
 	base := strings.TrimRight(baseURL, "/")
 	u, err := url.Parse(base)
