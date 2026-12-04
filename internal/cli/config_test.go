@@ -259,12 +259,12 @@ func TestAuthLoginWritesProfileAndKeyring(t *testing.T) {
 	if p.Auth.Secret != "" {
 		t.Errorf("secret should not be inline when keyring works, got %q", p.Auth.Secret)
 	}
-	const keyringPrefix = "keyring://pve-cli/"
+	const keyringPrefix = "keyring://pve-cli.credentials/"
 	if !strings.HasPrefix(p.Auth.SecretRef, keyringPrefix) {
 		t.Fatalf("secret_ref = %q, want prefix %q", p.Auth.SecretRef, keyringPrefix)
 	}
 	account := strings.TrimPrefix(p.Auth.SecretRef, keyringPrefix)
-	if got, err := keyring.Get("pve-cli", account); err != nil || got != "s3cr3t" {
+	if got, err := keyring.Get(keyringCredentialService, account); err != nil || got != "s3cr3t" {
 		t.Errorf("keyring secret = %q, want s3cr3t", got)
 	}
 }
@@ -280,6 +280,9 @@ func TestNextLoginKeyringAccountUsesNextUnreferencedGeneration(t *testing.T) {
 		{name: "next generation", profiles: map[string]config.Profile{
 			"lab": {Auth: config.AuthConfig{SecretRef: "keyring://pve-cli/lab:4"}},
 		}, want: "lab:5"},
+		{name: "current generated credential reference", profiles: map[string]config.Profile{
+			"lab": {Auth: config.AuthConfig{SecretRef: "keyring://pve-cli.credentials/lab:4"}},
+		}, want: "lab:5"},
 		{name: "legacy reference", profiles: map[string]config.Profile{
 			"lab": {Auth: config.AuthConfig{SecretRef: "keyring://pve-cli/lab"}},
 		}, want: "lab:1"},
@@ -288,8 +291,12 @@ func TestNextLoginKeyringAccountUsesNextUnreferencedGeneration(t *testing.T) {
 		}, want: "lab:1"},
 		{name: "candidate referenced by another profile", profiles: map[string]config.Profile{
 			"lab":   {Auth: config.AuthConfig{SecretRef: "keyring://pve-cli/lab:4"}},
-			"other": {Auth: config.AuthConfig{SecretRef: "keyring://pve-cli/lab:5"}},
+			"other": {Auth: config.AuthConfig{SecretRef: "keyring://pve-cli.credentials/lab:5"}},
 		}, want: "lab:6"},
+		{name: "legacy namespace does not reserve generated account", profiles: map[string]config.Profile{
+			"lab":   {Auth: config.AuthConfig{SecretRef: "keyring://pve-cli/lab:4"}},
+			"other": {Auth: config.AuthConfig{SecretRef: "keyring://pve-cli/lab:5"}},
+		}, want: "lab:5"},
 		{name: "keyring floor above config reference wins", profiles: map[string]config.Profile{
 			"lab": {Auth: config.AuthConfig{SecretRef: "keyring://pve-cli/lab:4"}},
 		}, keyringFloor: "8", want: "lab:9"},
@@ -322,8 +329,8 @@ func TestAuthLoginGenerationSurvivesRestoringOlderConfig(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := f.Profiles["lab"].Auth.SecretRef; got != "keyring://pve-cli/"+want {
-			t.Fatalf("secret_ref = %q, want keyring://pve-cli/%s", got, want)
+		if got := f.Profiles["lab"].Auth.SecretRef; got != "keyring://pve-cli.credentials/"+want {
+			t.Fatalf("secret_ref = %q, want keyring://pve-cli.credentials/%s", got, want)
 		}
 	}
 
@@ -335,7 +342,7 @@ func TestAuthLoginGenerationSurvivesRestoringOlderConfig(t *testing.T) {
 	}
 	login("credential-2")
 	ref("lab:2")
-	if got, err := keyring.Get(keyringService, "lab:2"); err != nil || got != "credential-2" {
+	if got, err := keyring.Get(keyringCredentialService, "lab:2"); err != nil || got != "credential-2" {
 		t.Fatalf("second credential = %q, %v; want credential-2", got, err)
 	}
 
@@ -344,15 +351,15 @@ func TestAuthLoginGenerationSurvivesRestoringOlderConfig(t *testing.T) {
 	}
 	login("credential-3")
 	ref("lab:3")
-	if got, err := keyring.Get(keyringService, "lab:2"); err != nil || got != "credential-2" {
+	if got, err := keyring.Get(keyringCredentialService, "lab:2"); err != nil || got != "credential-2" {
 		t.Errorf("restored-config login overwrote lab:2 credential: %q, %v", got, err)
 	}
-	if got, err := keyring.Get(keyringService, "lab:3"); err != nil || got != "credential-3" {
+	if got, err := keyring.Get(keyringCredentialService, "lab:3"); err != nil || got != "credential-3" {
 		t.Errorf("third credential = %q, %v; want credential-3", got, err)
 	}
 }
 
-func TestAuthLoginGenerationMarkersUseSeparateKeyringService(t *testing.T) {
+func TestAuthLoginGeneratedCredentialsAreIsolatedFromLegacyNamespace(t *testing.T) {
 	keyring.MockInit()
 	path := withTempConfig(t)
 	login := func(profile, secret string) {
@@ -369,9 +376,15 @@ func TestAuthLoginGenerationMarkersUseSeparateKeyringService(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// An older binary writes unrestricted profile-derived accounts under
+	// pve-cli. That write must not overwrite the generated pve-cli.credentials
+	// account with the same name.
+	if err := keyring.Set(keyringService, "generation:lab:1", "old-version-value"); err != nil {
+		t.Fatal(err)
+	}
 	for profile, want := range map[string]string{
-		"generation:lab": "keyring://pve-cli/generation:lab:1",
-		"lab:1":          "keyring://pve-cli/lab:1:1",
+		"generation:lab": "keyring://pve-cli.credentials/generation:lab:1",
+		"lab:1":          "keyring://pve-cli.credentials/lab:1:1",
 	} {
 		p, ok := f.Profiles[profile]
 		if !ok {
@@ -380,15 +393,17 @@ func TestAuthLoginGenerationMarkersUseSeparateKeyringService(t *testing.T) {
 		if p.Auth.SecretRef != want {
 			t.Errorf("profile %q secret_ref = %q, want %q", profile, p.Auth.SecretRef, want)
 		}
-		account := strings.TrimPrefix(p.Auth.SecretRef, "keyring://pve-cli/")
-		secret, getErr := keyring.Get(keyringService, account)
+		secret, getErr := config.ResolveSecretRef(p.Auth.SecretRef)
 		wantSecret := map[string]string{"generation:lab": "first-secret", "lab:1": "second-secret"}[profile]
 		if getErr != nil || secret != wantSecret {
-			t.Errorf("profile %q credential = %q, %v; want %q", profile, secret, getErr, wantSecret)
+			t.Errorf("profile %q resolved credential = %q, %v; want %q", profile, secret, getErr, wantSecret)
 		}
 	}
-	if got, err := keyring.Get(keyringService, "generation:lab:1"); err != nil || got != "first-secret" {
-		t.Errorf("first credential after second login = %q, %v; want first-secret", got, err)
+	if got, err := keyring.Get(keyringCredentialService, "generation:lab:1"); err != nil || got != "first-secret" {
+		t.Errorf("generated credential after legacy write = %q, %v; want first-secret", got, err)
+	}
+	if got, err := keyring.Get(keyringService, "generation:lab:1"); err != nil || got != "old-version-value" {
+		t.Errorf("legacy namespace collision = %q, %v; want old-version-value", got, err)
 	}
 	if got, err := keyring.Get(keyringGenerationService, "generation:lab:1"); err != nil || got != "1" {
 		t.Errorf("second profile marker = %q, %v; want metadata value 1", got, err)
@@ -398,7 +413,7 @@ func TestAuthLoginGenerationMarkersUseSeparateKeyringService(t *testing.T) {
 func TestAuthLoginReclaimsUnreferencedKeyringGeneration(t *testing.T) {
 	keyring.MockInit()
 	path := withTempConfig(t)
-	if err := keyring.Set(keyringService, "lab:1", "abandoned-credential"); err != nil {
+	if err := keyring.Set(keyringCredentialService, "lab:1", "abandoned-credential"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -411,10 +426,10 @@ func TestAuthLoginReclaimsUnreferencedKeyringGeneration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := f.Profiles["lab"].Auth.SecretRef; got != "keyring://pve-cli/lab:1" {
-		t.Fatalf("secret_ref = %q, want keyring://pve-cli/lab:1", got)
+	if got := f.Profiles["lab"].Auth.SecretRef; got != "keyring://pve-cli.credentials/lab:1" {
+		t.Fatalf("secret_ref = %q, want keyring://pve-cli.credentials/lab:1", got)
 	}
-	if got, err := keyring.Get(keyringService, "lab:1"); err != nil || got != "new-credential" {
+	if got, err := keyring.Get(keyringCredentialService, "lab:1"); err != nil || got != "new-credential" {
 		t.Errorf("reclaimed keyring entry = %q, %v; want new-credential", got, err)
 	}
 }
@@ -469,8 +484,17 @@ func TestConfigViewRedactsInlineSecret(t *testing.T) {
 	if err := config.Save(path, &config.File{
 		Profiles: map[string]config.Profile{
 			"x": {Provider: "pve", Server: "https://h:8006",
-				Auth:    config.AuthConfig{Type: "token", TokenID: "a!b", Secret: "PLAINTEXT"},
-				Headers: map[string]string{"X-API-Token": "TOKENVALUE", "X-API-Key": "KEYVALUE", "X-Proxy-Project": "visible-value"}},
+				Auth: config.AuthConfig{Type: "token", TokenID: "a!b", Secret: "PLAINTEXT"},
+				Headers: map[string]string{
+					"X-API-Token":          "TOKENVALUE",
+					"X-API-Key":            "KEYVALUE",
+					"X-Gateway-Credential": "CREDENTIALVALUE",
+					"X-Bearer-Token":       "BEARERVALUE",
+					"X-Session-ID":         "SESSIONVALUE",
+					"X-JWT":                "JWTVALUE",
+					"X-Passwd":             "PASSWDVALUE",
+					"X-Proxy-Project":      "visible-value",
+				}},
 		},
 	}); err != nil {
 		t.Fatal(err)
@@ -479,7 +503,10 @@ func TestConfigViewRedactsInlineSecret(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, secret := range []string{"PLAINTEXT", "TOKENVALUE", "KEYVALUE"} {
+	for _, secret := range []string{
+		"PLAINTEXT", "TOKENVALUE", "KEYVALUE", "CREDENTIALVALUE", "BEARERVALUE",
+		"SESSIONVALUE", "JWTVALUE", "PASSWDVALUE",
+	} {
 		if strings.Contains(out, secret) {
 			t.Errorf("config view leaked %s:\n%s", secret, out)
 		}

@@ -15,14 +15,14 @@ import (
 // vncwebsocket), reusing the client's TLS policy and auth (token header or
 // ticket cookie). Used by the interactive console.
 func (c *Client) DialWebsocket(ctx context.Context, path string, query url.Values) (*websocket.Conn, error) {
-	u := *c.base
+	u, err := apiRequestURL(c.base, path)
+	if err != nil {
+		return nil, err
+	}
 	u.Scheme = "wss"
 	if c.base.Scheme == "http" {
 		u.Scheme = "ws"
 	}
-	basePath := strings.TrimRight(c.base.Path, "/")
-	u.Path = basePath + "/api2/json" + path
-	u.RawPath = ""
 	u.RawQuery = query.Encode()
 
 	hdr := cloneHeader(c.headers)

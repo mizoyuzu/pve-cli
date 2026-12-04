@@ -90,6 +90,35 @@ func TestClientPreservesBasePathAndCustomHeader(t *testing.T) {
 	}
 }
 
+func TestClientPreservesEscapedBasePath(t *testing.T) {
+	type observedRequest struct {
+		requestURI string
+		path       string
+	}
+	gotRequest := make(chan observedRequest, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotRequest <- observedRequest{requestURI: r.RequestURI, path: r.URL.Path}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"data":null}`))
+	}))
+	defer srv.Close()
+
+	client, err := New(Options{BaseURL: srv.URL + "/team%2Fa"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.DoRaw(context.Background(), &Request{Method: http.MethodGet, Path: "/version"}); err != nil {
+		t.Fatalf("GET: %v", err)
+	}
+	got := <-gotRequest
+	if got.requestURI != "/team%2Fa/api2/json/version" {
+		t.Errorf("RequestURI = %q, want /team%%2Fa/api2/json/version", got.requestURI)
+	}
+	if got.path != "/team/a/api2/json/version" {
+		t.Errorf("decoded path = %q, want /team/a/api2/json/version", got.path)
+	}
+}
+
 func TestNewHTTPClientCarriesCustomHeaders(t *testing.T) {
 	var got string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

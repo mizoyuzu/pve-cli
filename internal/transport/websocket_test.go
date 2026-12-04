@@ -83,3 +83,40 @@ func TestDialWebsocketPreservesBasePath(t *testing.T) {
 		t.Errorf("websocket path = %q, want /team-a/api2/json/nodes/n/qemu/100/vncwebsocket", got)
 	}
 }
+
+func TestDialWebsocketPreservesEscapedBasePath(t *testing.T) {
+	type observedRequest struct {
+		requestURI string
+		path       string
+	}
+	gotRequest := make(chan observedRequest, 1)
+	up := websocket.Upgrader{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotRequest <- observedRequest{requestURI: r.RequestURI, path: r.URL.Path}
+		c, err := up.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		_ = c.Close()
+	}))
+	defer srv.Close()
+
+	cl, err := New(Options{BaseURL: srv.URL + "/team%2Fa"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := cl.DialWebsocket(context.Background(), "/nodes/n/qemu/100/vncwebsocket", url.Values{})
+	if err != nil {
+		t.Fatalf("DialWebsocket: %v", err)
+	}
+	_ = conn.Close()
+
+	got := <-gotRequest
+	const wantURI = "/team%2Fa/api2/json/nodes/n/qemu/100/vncwebsocket"
+	if got.requestURI != wantURI {
+		t.Errorf("RequestURI = %q, want %s", got.requestURI, wantURI)
+	}
+	if got.path != "/team/a/api2/json/nodes/n/qemu/100/vncwebsocket" {
+		t.Errorf("decoded path = %q, want /team/a/api2/json/nodes/n/qemu/100/vncwebsocket", got.path)
+	}
+}

@@ -454,6 +454,20 @@ func keyringRefFile() *File {
 	return f
 }
 
+func TestResolveSecretRefSupportsGeneratedCredentialService(t *testing.T) {
+	keyring.MockInit()
+	if err := keyring.Set("pve-cli.credentials", "homelab:1", "generated-secret"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ResolveSecretRef("keyring://pve-cli.credentials/homelab:1")
+	if err != nil {
+		t.Fatalf("resolve generated credential ref: %v", err)
+	}
+	if got != "generated-secret" {
+		t.Errorf("resolved credential = %q, want generated-secret", got)
+	}
+}
+
 // #34: a locked/unavailable keyring must not block a valid env or flag secret —
 // the profile reference is only dereferenced when nothing higher is set.
 func TestUnavailableKeyringDoesNotBlockOverrides(t *testing.T) {

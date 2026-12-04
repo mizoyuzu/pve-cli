@@ -55,12 +55,12 @@ func loginKeyringSecret(t *testing.T, profile string) string {
 	if !ok {
 		t.Fatalf("profile %q not found in config", profile)
 	}
-	const keyringPrefix = "keyring://pve-cli/"
+	const keyringPrefix = "keyring://pve-cli.credentials/"
 	if !strings.HasPrefix(p.Auth.SecretRef, keyringPrefix) {
 		t.Fatalf("profile %q secret_ref = %q, want prefix %q", profile, p.Auth.SecretRef, keyringPrefix)
 	}
 	account := strings.TrimPrefix(p.Auth.SecretRef, keyringPrefix)
-	v, err := keyring.Get(keyringService, account)
+	v, err := keyring.Get(keyringCredentialService, account)
 	if err != nil {
 		t.Fatalf("keyring get: %v", err)
 	}
@@ -200,7 +200,7 @@ func TestAuthLoginRejectsEmptyStdinSecret(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "empty credential") {
 		t.Fatalf("expected empty-credential error, got %v", err)
 	}
-	if _, kerr := keyring.Get(keyringService, "empty"); kerr == nil {
+	if _, kerr := keyring.Get(keyringCredentialService, "empty:1"); kerr == nil {
 		t.Error("an empty credential was stored in the keyring")
 	}
 }

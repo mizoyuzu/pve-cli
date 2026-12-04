@@ -26,8 +26,9 @@ import (
 )
 
 const (
-	keyringService           = provider.KeyringService
-	keyringGenerationService = keyringService + ".generation"
+	keyringService           = provider.KeyringService           // legacy refs and cached TFA tickets
+	keyringCredentialService = provider.CredentialKeyringService // newly generated login credentials
+	keyringGenerationService = keyringService + ".generation"    // credential-generation high-water marks
 )
 
 // otpPrompter returns the interactive two-factor prompt for user, or nil when
@@ -288,7 +289,7 @@ func newConfigInitCmd() *cobra.Command {
 				Profiles: map[string]config.Profile{"default": {
 					Provider: "pve",
 					Server:   "https://CHANGE-ME:8006",
-					Auth:     config.AuthConfig{Type: "token", TokenID: "user@pam!name", SecretRef: "keyring://pve-cli/default"},
+					Auth:     config.AuthConfig{Type: "token", TokenID: "user@pam!name", SecretRef: "keyring://pve-cli.credentials/default:1"},
 				}},
 			}
 			if err := config.Save(path, f); err != nil {
@@ -617,12 +618,12 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 
 			stagedKeyringAccount := nextLoginKeyringAccount(f, profile, readLoginKeyringGeneration(profile))
 			credentialStoredInKeyring := false
-			if keyringSetErr := keyring.Set(keyringService, stagedKeyringAccount, cred); keyringSetErr != nil {
+			if keyringSetErr := keyring.Set(keyringCredentialService, stagedKeyringAccount, cred); keyringSetErr != nil {
 				fmt.Fprintf(os.Stderr, "[pc] keyring unavailable (%v); storing credential in config file\n", keyringSetErr)
 				auth.Secret = cred
 			} else {
 				credentialStoredInKeyring = true
-				auth.SecretRef = fmt.Sprintf("keyring://%s/%s", keyringService, stagedKeyringAccount)
+				auth.SecretRef = fmt.Sprintf("keyring://%s/%s", keyringCredentialService, stagedKeyringAccount)
 			}
 			prof := config.Profile{
 				Provider:      orElse(provider, "pve"),
@@ -642,7 +643,7 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 
 			if err := config.Save(path, f); err != nil {
 				if credentialStoredInKeyring {
-					if cleanupErr := keyring.Delete(keyringService, stagedKeyringAccount); cleanupErr != nil && !errors.Is(cleanupErr, keyring.ErrNotFound) {
+					if cleanupErr := keyring.Delete(keyringCredentialService, stagedKeyringAccount); cleanupErr != nil && !errors.Is(cleanupErr, keyring.ErrNotFound) {
 						fmt.Fprintf(os.Stderr, "[pc] warning: could not remove staged keyring credential after config save failed: %v\n", cleanupErr)
 					}
 				}
@@ -719,10 +720,9 @@ func nextLoginKeyringAccount(f *config.File, profile, keyringFloor string) strin
 		}
 	}
 	if f != nil {
-		const keyringPrefix = "keyring://" + keyringService + "/"
 		profileSecretRef := f.Profiles[profile].Auth.SecretRef
-		if strings.HasPrefix(profileSecretRef, keyringPrefix) {
-			account := strings.TrimPrefix(profileSecretRef, keyringPrefix)
+		if service, account, ok := parseKeyringRef(profileSecretRef); ok &&
+			(service == keyringService || service == keyringCredentialService) {
 			generationPrefix := profile + ":"
 			if strings.HasPrefix(account, generationPrefix) {
 				generation := strings.TrimPrefix(account, generationPrefix)
@@ -739,7 +739,7 @@ func nextLoginKeyringAccount(f *config.File, profile, keyringFloor string) strin
 	one := big.NewInt(1)
 	for {
 		account := profile + ":" + nextGeneration.String()
-		secretRef := "keyring://" + keyringService + "/" + account
+		secretRef := "keyring://" + keyringCredentialService + "/" + account
 		referenced := false
 		if f != nil {
 			for _, p := range f.Profiles {
@@ -754,6 +754,14 @@ func nextLoginKeyringAccount(f *config.File, profile, keyringFloor string) strin
 		}
 		nextGeneration.Add(nextGeneration, one)
 	}
+}
+
+func parseKeyringRef(ref string) (service, account string, ok bool) {
+	if !strings.HasPrefix(ref, "keyring://") {
+		return "", "", false
+	}
+	service, account, ok = strings.Cut(strings.TrimPrefix(ref, "keyring://"), "/")
+	return service, account, ok && service != "" && account != ""
 }
 
 func isDecimalGeneration(generation string) bool {

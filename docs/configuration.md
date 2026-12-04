@@ -45,7 +45,7 @@ profiles:
     auth:
       type: token                                 # token | ticket
       token_id: "svc@pve!cli"
-      secret_ref: "keyring://pve-cli/homelab"     # see "Secrets" below
+      secret_ref: "keyring://pve-cli.credentials/homelab:1" # see "Secrets" below
     tls:
       fingerprint: "sha256:AB:CD:..."             # pin self-signed certs
       verify: true
@@ -57,7 +57,7 @@ profiles:
   corp-pdm:
     provider: pdm
     server: https://pdm.example:443
-    auth: { type: token, token_id: "svc@pdm!cli", secret_ref: "keyring://pve-cli/corp-pdm" }
+    auth: { type: token, token_id: "svc@pdm!cli", secret_ref: "keyring://pve-cli.credentials/corp-pdm:1" }
     tls:  { ca_file: "/etc/ssl/certs/pdm-ca.pem" }
 ```
 
@@ -73,10 +73,6 @@ custom-header route when headers are set.
 Custom headers are sent on API requests, ticket login, and console websocket
 upgrades. They can be configured per profile:
 
-Server URLs may include a base path, such as a reverse-proxy prefix
-(`https://gateway.example/team-a`). That path is preserved for API, ticket, and
-WebSocket requests.
-
 ```yaml
 profiles:
   homelab:
@@ -84,6 +80,10 @@ profiles:
       X-Proxy-Project: operations
       X-Request-Source: pc
 ```
+
+Server URLs may include a base path, such as a reverse-proxy prefix
+(`https://gateway.example/team-a`). That path is preserved for API, ticket, and
+WebSocket requests.
 
 For a one-off or scripted override, repeat `--header` or set
 `PVE_CLI_HEADERS` to newline-separated `Name: value` lines (blank lines are
@@ -102,10 +102,9 @@ bytes and obs-text are allowed. The client reserves `Authorization`,
 `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `CSRFPreventionToken`,
 `Content-Length`, `Transfer-Encoding`, `Connection`, `Host`, `Content-Type`,
 `Upgrade`, `Trailer`, `Accept-Encoding`, all `Sec-WebSocket-*` names,
-`Idempotency-Key`, and `X-Idempotency-Key`. `Trailer` is ignored by the transport;
-setting `Accept-Encoding` disables Go's automatic response decompression. These
-reserved names do not block ordinary proxy-specific headers such as
-`X-Proxy-Project`.
+`Idempotency-Key`, and `X-Idempotency-Key`. These names are rejected by the
+validator because the protocol or transport owns them; ordinary proxy-specific
+headers such as `X-Proxy-Project` remain configurable.
 
 Persisted profile headers are bound to the endpoint stored independently in
 `headers_server` (normalized when possible), not merely to the profile's current
@@ -150,17 +149,23 @@ new header to the profile's current normalized endpoint.
 
 ## Authentication
 
-Each keyring-backed `pc auth login` stores a credential under the next
-generation account (`<profile>:<n>`, for example `lab:1`) and points the saved
-profile at that entry. The committed generation high-water mark is tracked in a
-separate OS keyring metadata service (`pve-cli.generation`, account
-`generation:<profile>`), so restoring an older config cannot cause a committed
-generation to be reused and metadata cannot overwrite a credential account.
-Accounts referenced by any profile are also skipped. If a login is interrupted
-after writing the credential but before saving the config, the high-water mark
-is unchanged and the next login reuses that same unreferenced generation to
-reclaim the abandoned entry. Previously committed entries are left in place;
-failed config saves remove only the newly staged entry.
+Each keyring-backed `pc auth login` stores a credential in the separate
+`pve-cli.credentials` service under the next generation account
+(`<profile>:<n>`, for example `keyring://pve-cli.credentials/lab:1`) and points
+the saved profile at that entry. Keeping generated credentials out of the
+`pve-cli` service prevents older binaries—which use unrestricted profile names
+in that namespace—from overwriting them. Existing hand-authored
+`keyring://pve-cli/<key>` references remain supported, and the `pve-cli`
+service continues to hold cached TFA tickets. The committed generation
+high-water mark is tracked in a third OS keyring metadata service
+(`pve-cli.generation`, account `generation:<profile>`), so restoring an older
+config cannot cause a committed generation to be reused and metadata cannot
+overwrite a credential account. Accounts referenced by any profile in the
+generated-credential service are also skipped. If a login is interrupted after
+writing the credential but before saving the config, the high-water mark is
+unchanged and the next login reuses that same unreferenced generation to reclaim
+the abandoned entry. Previously committed entries are left in place; failed
+config saves remove only the newly staged entry.
 
 ### API token (recommended)
 
@@ -180,7 +185,7 @@ pc auth login https://pve1.example:8006 --user root@pam
 …which writes:
 
 ```yaml
-auth: { type: ticket, user: "root@pam", secret_ref: "keyring://pve-cli/home" }
+auth: { type: ticket, user: "root@pam", secret_ref: "keyring://pve-cli.credentials/default:1" }
 ```
 
 The password is the profile "secret" (keyring/env/inline, as below). Provide it
@@ -242,7 +247,10 @@ answers it the same way; it has been verified live against PVE only.
 The `secret_ref` field dereferences a secret instead of storing it in plaintext:
 
 - `keyring://<service>/<key>` — OS keyring (Secret Service / Keychain / WinCred).
-  `pc auth login` writes here by default.
+  `pc auth login` writes generated credentials to
+  `keyring://pve-cli.credentials/<profile>:<generation>`. Existing
+  `keyring://pve-cli/<key>` references continue to resolve; `pve-cli` also
+  remains the service for cached TFA tickets.
 - `env:NAME` — read from environment variable `NAME`.
 
 A plaintext `secret:` is supported but warns on use. Headless machines without a

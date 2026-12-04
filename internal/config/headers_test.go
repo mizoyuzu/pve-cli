@@ -22,3 +22,22 @@ func TestHeadersFingerprintIsStableAndRouteSpecific(t *testing.T) {
 		t.Error("length-prefixed fields must avoid ambiguous concatenations")
 	}
 }
+
+func TestSensitiveHeaderNameRedactsCredentialMarkers(t *testing.T) {
+	for _, name := range []string{
+		"X-Gateway-Credential",
+		"X-Bearer-Token",
+		"X-Session-ID",
+		"X-JWT",
+		"X-Passwd",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if !SensitiveHeaderName(name) {
+				t.Errorf("SensitiveHeaderName(%q) = false, want true", name)
+			}
+		})
+	}
+	if SensitiveHeaderName("X-Proxy-Project") {
+		t.Error("SensitiveHeaderName(X-Proxy-Project) = true, want false")
+	}
+}

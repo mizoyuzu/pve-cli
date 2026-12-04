@@ -270,6 +270,63 @@ func TestAuthLoginProviderOverrideSkipsHeadersFromDifferentProviderEndpoint(t *t
 	}
 }
 
+func TestAuthLoginProviderOverrideVerifiesWithoutDifferentProviderHeaders(t *testing.T) {
+	totpEnv(t)
+	noTTY(t)
+	t.Setenv("PVE_CLI_HEADERS", "")
+	ts := newTOTPServer(t)
+	path := config.DefaultPath()
+	if err := config.Save(path, &config.File{
+		CurrentContext: "tfa",
+		Contexts:       map[string]config.Context{"tfa": {Profile: "tfa"}},
+		Profiles: map[string]config.Profile{
+			"tfa": {
+				Provider: "pbs", Server: "https://same.example",
+				Auth:    config.AuthConfig{Type: "ticket", User: totpUser},
+				Headers: config.Headers{"X-Login-Route": "pbs-gateway"},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var err error
+	stderr := captureStderr(t, func() {
+		_, err = runCLI(t, "auth", "login", ts.URL, "--provider", "pve",
+			"--user", totpUser, "--password-ref", "env:PC_TEST_TOTP_PW", "--profile", "tfa",
+			"--otp", totpCode, "--fingerprint", "sha256:"+strings.Repeat("ab", 32))
+	})
+	if err != nil {
+		t.Fatalf("verified auth login with provider override: %v", err)
+	}
+	if !strings.Contains(stderr, "saved headers") || !strings.Contains(stderr, "were not sent") {
+		t.Errorf("expected a provider-endpoint header warning, got %q", stderr)
+	}
+	if got := ts.loginLog(); got != "password,challenge" {
+		t.Fatalf("ticket login requests = %q, want password,challenge", got)
+	}
+	ts.mu.Lock()
+	if len(ts.headers) != 2 {
+		t.Errorf("ticket requests carried headers %v; want exactly two requests", ts.headers)
+	}
+	for i, got := range ts.headers {
+		if got != "" {
+			t.Errorf("ticket request %d carried PBS header %q", i+1, got)
+		}
+	}
+	ts.mu.Unlock()
+	f, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := f.Profiles["tfa"].Provider; got != "pve" {
+		t.Errorf("saved provider = %q, want pve", got)
+	}
+	if got := f.Profiles["tfa"].Headers; len(got) != 0 {
+		t.Errorf("PBS headers were retained for the PVE endpoint: %#v", got)
+	}
+}
+
 func TestAuthLoginTicketCacheIsScopedToEffectiveHeaderRoute(t *testing.T) {
 	totpEnv(t)
 	noTTY(t)
@@ -394,6 +451,9 @@ func TestAuthLoginRestoresPreviousCredentialWhenConfigSaveFails(t *testing.T) {
 	}
 	if got, getErr := keyring.Get(keyringService, "lab"); getErr != nil || got != "old-password" {
 		t.Errorf("keyring credential after failed save = %q, %v; want old-password", got, getErr)
+	}
+	if _, getErr := keyring.Get(keyringCredentialService, "lab:1"); getErr == nil {
+		t.Error("failed config save left the staged generated credential in the keyring")
 	}
 	f, loadErr := config.Load(path)
 	if loadErr != nil {

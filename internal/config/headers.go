@@ -58,7 +58,10 @@ func HeadersFingerprint(headers Headers) string {
 // config output.
 func SensitiveHeaderName(name string) bool {
 	name = strings.ToLower(name)
-	for _, marker := range []string{"authorization", "cookie", "token", "secret", "key", "password", "signature", "auth"} {
+	for _, marker := range []string{
+		"authorization", "cookie", "token", "secret", "key", "password", "signature", "auth",
+		"credential", "bearer", "session", "jwt", "passwd",
+	} {
 		if strings.Contains(name, marker) {
 			return true
 		}
