@@ -11,6 +11,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -21,7 +22,7 @@ import (
 	"github.com/ciroiriarte/pve-cli/internal/config"
 )
 
-type loginProfileUpdate func(*config.File, config.AuthConfig)
+type loginProfileUpdate func(*config.File, config.AuthConfig) error
 
 const (
 	loginCredentialLockTimeout = 30 * time.Second
@@ -59,6 +60,10 @@ var tryLoginCredentialFileLock = func(ctx context.Context, lock *flock.Flock, re
 	return lock.TryLockContext(ctx, retry)
 }
 
+// loginCredentialLockPathsLoader is replaceable in tests that simulate
+// processes with different temporary-filesystem namespaces.
+var loginCredentialLockPathsLoader = loginCredentialLockPaths
+
 func newLoginCredentialNonce() (string, error) {
 	var nonce [16]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
@@ -89,7 +94,7 @@ func commitLoginProfileWithSave(
 	update loginProfileUpdate,
 	saveConfig func(string, *config.File) error,
 ) error {
-	return withLoginCredentialLock(func() error {
+	return withLoginCredentialConfigLock(path, func() error {
 		return commitLoginProfileLocked(path, profile, credential, auth, update, saveConfig)
 	})
 }
@@ -135,7 +140,10 @@ func commitLoginProfileLocked(
 		auth.SecretRef = fmt.Sprintf("keyring://%s/%s", keyringCredentialService, stagedAccount)
 	}
 
-	update(f, auth)
+	if err := update(f, auth); err != nil {
+		cleanupStagedLoginCredential(stagedAccount, credentialStoredInKeyring)
+		return err
+	}
 	if saveConfig == nil {
 		saveConfig = config.Save
 	}
@@ -166,7 +174,28 @@ func withLoginCredentialLock(fn func() error) (retErr error) {
 }
 
 func withLoginCredentialLockTimeout(timeout time.Duration, fn func() error) (retErr error) {
-	return withLoginCredentialLockPathLoaderTimeout(timeout, loginCredentialLockPaths, fn)
+	return withLoginCredentialLockPathLoaderTimeout(timeout, loginCredentialLockPathsLoader, fn)
+}
+
+// withLoginCredentialConfigLock adds a lock beside the selected config file to
+// the stable system lock candidates. The config-directory lock coordinates
+// writers that see different temporary filesystem inodes but share the YAML.
+func withLoginCredentialConfigLock(path string, fn func() error) error {
+	return withLoginCredentialConfigLockPathLoaderTimeout(path, loginCredentialLockTimeout, loginCredentialLockPathsLoader, fn)
+}
+
+func withLoginCredentialConfigLockPathLoaderTimeout(path string, timeout time.Duration, loadPaths func() ([]string, error), fn func() error) error {
+	return withLoginCredentialLockPathLoaderTimeout(timeout, func() ([]string, error) {
+		paths, err := loadPaths()
+		if err != nil {
+			return nil, err
+		}
+		configLockPath, err := loginConfigFileLockPath(path)
+		if err != nil {
+			return nil, err
+		}
+		return append(paths, configLockPath), nil
+	}, fn)
 }
 
 func withLoginCredentialLockPathsTimeout(paths []string, timeout time.Duration, fn func() error) (retErr error) {
@@ -203,8 +232,15 @@ func acquireLoginCredentialFileLocks(ctx context.Context, paths []string) ([]*fl
 	if len(paths) == 0 {
 		return nil, fmt.Errorf("no shared login/config lock paths were selected")
 	}
-	locks := make([]*flock.Flock, 0, len(paths))
-	for _, path := range paths {
+	orderedPaths := append([]string(nil), paths...)
+	sort.Strings(orderedPaths)
+	locks := make([]*flock.Flock, 0, len(orderedPaths))
+	previousPath := ""
+	for _, path := range orderedPaths {
+		if path == previousPath {
+			continue
+		}
+		previousPath = path
 		lock := flock.New(path)
 		for {
 			acquired, err := tryLoginCredentialFileLock(ctx, lock, loginCredentialLockRetry)
@@ -229,6 +265,51 @@ func acquireLoginCredentialFileLocks(ctx context.Context, paths []string) ([]*fl
 		}
 	}
 	return locks, nil
+}
+
+// loginConfigFileLockPath places a persistent advisory lock next to the
+// canonical config target. Resolving the existing target (or its deepest
+// existing parent) makes aliases to the same YAML converge on one lock path.
+func loginConfigFileLockPath(path string) (string, error) {
+	if strings.TrimSpace(path) == "" {
+		return "", fmt.Errorf("config path is empty")
+	}
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return "", fmt.Errorf("resolve config path for locking: %w", err)
+	}
+	canonical, err := resolveLoginConfigPath(filepath.Clean(absolute))
+	if err != nil {
+		return "", err
+	}
+	dir := filepath.Dir(canonical)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", fmt.Errorf("create config directory for lock %q: %w", dir, err)
+	}
+	return filepath.Join(dir, "."+filepath.Base(canonical)+".pve-cli.lock"), nil
+}
+
+func resolveLoginConfigPath(path string) (string, error) {
+	current := filepath.Clean(path)
+	var suffix []string
+	for {
+		resolved, err := filepath.EvalSymlinks(current)
+		if err == nil {
+			for i := len(suffix) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, suffix[i])
+			}
+			return filepath.Clean(resolved), nil
+		}
+		if !os.IsNotExist(err) {
+			return "", fmt.Errorf("resolve config path for locking: %w", err)
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return filepath.Clean(path), nil
+		}
+		suffix = append(suffix, filepath.Base(current))
+		current = parent
+	}
 }
 
 func isLoginCredentialLockContention(err error) bool {

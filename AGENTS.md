@@ -140,8 +140,11 @@ account was confirmed absent and keyring `Set` failed), the profile records
 candidate lookup fails, login aborts rather than risking an overwrite or
 plaintext fallback. Generated credential accounts are operation-unique
 (`<profile>:<generation>:<random nonce>`); filesystem locks coordinate config
-edits/high-water marks but are not relied on for keyring uniqueness. Verify a
-login with `pc config test-auth`.
+edits/high-water marks but are not relied on for keyring uniqueness. Login and
+all CLI config read-modify-write commands take both the selected system lock
+candidates and a persistent sibling lock in the config file's own directory, so
+cooperating writers still serialize when their temporary filesystem namespaces
+differ. Verify a login with `pc config test-auth`.
 
 TFA (#18) lives in `auth.TicketProvider`, so `auth login` and runtime ticket
 acquisition share it: a `NeedTFA` / `…:!tfa!` challenge is answered with

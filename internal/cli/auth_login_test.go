@@ -142,12 +142,21 @@ func TestAuthLoginRequiresExactlyOneMethod(t *testing.T) {
 func TestAuthLoginRejectsRawQueryAndFragmentBeforeSideEffects(t *testing.T) {
 	noTTY(t)
 	originalProbe := probeServerCert
+	originalStore := storeLoginCredential
 	var probes atomic.Int32
+	var credentialWrites atomic.Int32
 	probeServerCert = func(string, time.Duration) (string, bool, error) {
 		probes.Add(1)
 		return "", false, nil
 	}
+	storeLoginCredential = func(service, account, secret string) error {
+		if service == keyringCredentialService {
+			credentialWrites.Add(1)
+		}
+		return originalStore(service, account, secret)
+	}
 	t.Cleanup(func() { probeServerCert = originalProbe })
+	t.Cleanup(func() { storeLoginCredential = originalStore })
 
 	for _, tc := range []struct {
 		name   string
@@ -161,6 +170,7 @@ func TestAuthLoginRejectsRawQueryAndFragmentBeforeSideEffects(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			keyring.MockInit()
+			credentialWrites.Store(0)
 			path := withTempConfig(t)
 			var args []string
 			if tc.ticket {
@@ -183,8 +193,8 @@ func TestAuthLoginRejectsRawQueryAndFragmentBeforeSideEffects(t *testing.T) {
 			if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
 				t.Errorf("invalid login wrote config file (stat error %v)", statErr)
 			}
-			if _, getErr := keyring.Get(keyringCredentialService, "blocked:1"); getErr == nil {
-				t.Error("invalid login saved a keyring credential")
+			if got := credentialWrites.Load(); got != 0 {
+				t.Errorf("invalid login attempted %d generated credential writes", got)
 			}
 		})
 	}
@@ -234,10 +244,11 @@ func TestAuthLoginConcurrentTransactionsCommitDistinctCredentials(t *testing.T) 
 			<-start
 			err := commitLoginProfile(tx.path, "lab", tx.secret,
 				config.AuthConfig{Type: "token", TokenID: "svc@pve!cli"},
-				func(f *config.File, auth config.AuthConfig) {
+				func(f *config.File, auth config.AuthConfig) error {
 					f.Profiles["lab"] = config.Profile{Provider: "pve", Server: tx.server, Auth: auth}
 					f.Contexts["lab"] = config.Context{Profile: "lab"}
 					f.CurrentContext = "lab"
+					return nil
 				},
 			)
 			results <- result{transaction: tx, err: err}
@@ -314,10 +325,11 @@ func TestAuthLoginGeneratedCredentialTransactionsSerializeAcrossConfigs(t *testi
 	releaseFailed := func() { releaseFailedSave.Do(func() { close(finishFailedSave) }) }
 	failedSaveErr := errors.New("injected config save failure")
 	update := func(server string) loginProfileUpdate {
-		return func(f *config.File, auth config.AuthConfig) {
+		return func(f *config.File, auth config.AuthConfig) error {
 			f.Profiles["lab"] = config.Profile{Provider: "pve", Server: server, Auth: auth}
 			f.Contexts["lab"] = config.Context{Profile: "lab"}
 			f.CurrentContext = "lab"
+			return nil
 		}
 	}
 
@@ -465,10 +477,11 @@ func TestAuthLoginUniqueCredentialsAcrossDisjointLockSets(t *testing.T) {
 		defer func() { warnLoginCredentialUnlockFailure(releaseLoginCredentialFileLocks(locks)) }()
 		return commitLoginProfileLocked(path, "lab", secret,
 			config.AuthConfig{Type: "token", TokenID: "svc@pve!cli"},
-			func(f *config.File, auth config.AuthConfig) {
+			func(f *config.File, auth config.AuthConfig) error {
 				f.Profiles["lab"] = config.Profile{Provider: "pve", Server: "https://" + filepath.Base(filepath.Dir(path)) + ".example", Auth: auth}
 				f.Contexts["lab"] = config.Context{Profile: "lab"}
 				f.CurrentContext = "lab"
+				return nil
 			},
 			func(path string, f *config.File) error {
 				_, account, ok := parseKeyringRef(f.Profiles["lab"].Auth.SecretRef)
@@ -710,6 +723,9 @@ func TestLoginCredentialLockCandidateSetIsSharedAcrossProcesses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(paths) != 2 {
+		t.Fatalf("selected %d candidate/fallback locks, want both: %q", len(paths), paths)
+	}
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	var releaseOnce sync.Once
@@ -735,9 +751,15 @@ func TestLoginCredentialLockCandidateSetIsSharedAcrossProcesses(t *testing.T) {
 		t.Fatal("parent did not acquire both candidate/fallback locks")
 	}
 
-	for _, index := range []int{1, 0} { // fallback first, then the preferred candidate
+	for _, probe := range []struct {
+		name  string
+		index int
+	}{
+		{name: "fallback-only", index: 1},
+		{name: "preferred-only", index: 0},
+	} {
 		cmd := exec.Command(os.Args[0], "-test.run=^TestLoginCredentialLockCandidateSetIsSharedAcrossProcesses$")
-		cmd.Env = append(os.Environ(), probeEnv+"=1", rootsEnv+"="+strings.Join(roots, string(os.PathListSeparator)), indexEnv+"="+strconv.Itoa(index))
+		cmd.Env = append(os.Environ(), probeEnv+"=1", rootsEnv+"="+strings.Join(roots, string(os.PathListSeparator)), indexEnv+"="+strconv.Itoa(probe.index))
 		output, childErr := cmd.CombinedOutput()
 		if childErr != nil {
 			releaseLocks()
@@ -746,7 +768,7 @@ func TestLoginCredentialLockCandidateSetIsSharedAcrossProcesses(t *testing.T) {
 				t.Fatalf("parent lock transaction: %v", err)
 			}
 			finished = true
-			t.Fatalf("child candidate %d lock probe failed: %v\n%s", index, childErr, output)
+			t.Fatalf("child %s lock probe failed: %v\n%s", probe.name, childErr, output)
 		}
 	}
 	releaseLocks()
@@ -800,10 +822,15 @@ func TestLoginCredentialLockRejectsPrecreatedForeignOwnedDirectory(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	foreignID := "S-1-5-21-111111111-222222222-333333333-4444"
-	if runtime.GOOS == "windows" && strings.EqualFold(foreignID, current.Uid) {
-		foreignID = "S-1-5-21-111111111-222222222-333333333-4445"
-	} else if runtime.GOOS != "windows" {
+	foreignID := "S-1-5-18"
+	if runtime.GOOS == "windows" {
+		for _, candidate := range []string{"S-1-5-18", "S-1-5-32-544", "S-1-5-32-545"} {
+			if !strings.EqualFold(candidate, current.Uid) {
+				foreignID = candidate
+				break
+			}
+		}
+	} else {
 		uid, parseErr := strconv.ParseUint(current.Uid, 10, 64)
 		if parseErr != nil {
 			t.Fatalf("parse current UID %q: %v", current.Uid, parseErr)
@@ -911,27 +938,31 @@ func TestLoginCredentialLockWaitIsBoundedAndReleasesCleanly(t *testing.T) {
 	}
 }
 
-func TestLoginCredentialLockRetriesEAGAIN(t *testing.T) {
-	originalTry := tryLoginCredentialFileLock
-	var attempts atomic.Int32
-	tryLoginCredentialFileLock = func(ctx context.Context, lock *flock.Flock, retry time.Duration) (bool, error) {
-		if attempts.Add(1) == 1 {
-			return false, syscall.EAGAIN
-		}
-		return lock.TryLockContext(ctx, retry)
-	}
-	t.Cleanup(func() { tryLoginCredentialFileLock = originalTry })
+func TestLoginCredentialLockRetriesContentionErrors(t *testing.T) {
+	for _, contention := range []syscall.Errno{syscall.EAGAIN, syscall.EACCES} {
+		t.Run(contention.Error(), func(t *testing.T) {
+			originalTry := tryLoginCredentialFileLock
+			var attempts atomic.Int32
+			tryLoginCredentialFileLock = func(ctx context.Context, lock *flock.Flock, retry time.Duration) (bool, error) {
+				if attempts.Add(1) == 1 {
+					return false, contention
+				}
+				return lock.TryLockContext(ctx, retry)
+			}
+			t.Cleanup(func() { tryLoginCredentialFileLock = originalTry })
 
-	called := false
-	err := withLoginCredentialLockPathsTimeout([]string{filepath.Join(t.TempDir(), "eagain.lock")}, time.Second, func() error {
-		called = true
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("lock acquisition after EAGAIN: %v", err)
-	}
-	if !called || attempts.Load() < 2 {
-		t.Fatalf("contention was not retried: callback=%t attempts=%d", called, attempts.Load())
+			called := false
+			err := withLoginCredentialLockPathsTimeout([]string{filepath.Join(t.TempDir(), "contention.lock")}, time.Second, func() error {
+				called = true
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("lock acquisition after %v: %v", contention, err)
+			}
+			if !called || attempts.Load() < 2 {
+				t.Fatalf("contention %v was not retried: callback=%t attempts=%d", contention, called, attempts.Load())
+			}
+		})
 	}
 }
 
@@ -1027,10 +1058,11 @@ func TestLoginCredentialUnlockFailureDoesNotFailCommittedConfig(t *testing.T) {
 			"unlock-warning",
 			"test-secret",
 			config.AuthConfig{Type: "token", TokenID: "svc@pve!cli"},
-			func(f *config.File, auth config.AuthConfig) {
+			func(f *config.File, auth config.AuthConfig) error {
 				f.Profiles["unlock-warning"] = config.Profile{Provider: "pve", Server: "https://pve.example:8006", Auth: auth}
 				f.Contexts["unlock-warning"] = config.Context{Profile: "unlock-warning"}
 				f.CurrentContext = "unlock-warning"
+				return nil
 			},
 			func(path string, f *config.File) error {
 				if err := config.Save(path, f); err != nil {

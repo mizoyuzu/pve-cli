@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -18,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gofrs/flock"
 	"github.com/zalando/go-keyring"
 
 	"github.com/ciroiriarte/pve-cli/internal/auth"
@@ -138,15 +140,21 @@ func totpEnv(t *testing.T) {
 	keyring.MockInit()
 	t.Setenv("PVE_CLI_CONFIG", filepath.Join(t.TempDir(), "config.yaml"))
 	t.Setenv("PVE_CLI_OTP", "")
+	// Runtime commands in these tests must resolve the local config fixture,
+	// never a developer's inherited server, header, profile, or context.
 	t.Setenv("PVE_CLI_SERVER", "")
+	t.Setenv("PVE_CLI_HEADERS", "")
+	t.Setenv("PVE_CLI_PROFILE", "")
+	t.Setenv("PVE_CLI_CONTEXT", "")
 	t.Setenv("PC_TEST_TOTP_PW", totpPW)
 }
 
 const (
-	authLoginWorkerEnv       = "PC_TEST_AUTH_LOGIN_WORKER"
-	authLoginWorkerArgsEnv   = "PC_TEST_AUTH_LOGIN_ARGS"
-	authLoginWorkerStderrEnv = "PC_TEST_AUTH_LOGIN_STDERR"
-	authLoginWorkerConfigEnv = "PC_TEST_AUTH_LOGIN_CONFIG"
+	authLoginWorkerEnv              = "PC_TEST_AUTH_LOGIN_WORKER"
+	authLoginWorkerArgsEnv          = "PC_TEST_AUTH_LOGIN_ARGS"
+	authLoginWorkerExpectedErrorEnv = "PC_TEST_AUTH_LOGIN_EXPECTED_ERROR"
+	authLoginWorkerStderrEnv        = "PC_TEST_AUTH_LOGIN_STDERR"
+	authLoginWorkerConfigEnv        = "PC_TEST_AUTH_LOGIN_CONFIG"
 )
 
 type authLoginChildProcess struct {
@@ -175,7 +183,13 @@ func TestAuthLoginProcessWorker(t *testing.T) {
 	t.Setenv("PVE_CLI_CONTEXT", "")
 	var loginErr error
 	stderr := captureStderr(t, func() { _, loginErr = runCLI(t, args...) })
-	if loginErr != nil {
+	expectedError := os.Getenv(authLoginWorkerExpectedErrorEnv)
+	if expectedError != "" {
+		if loginErr == nil || !strings.Contains(loginErr.Error(), expectedError) {
+			t.Fatalf("subprocess auth login error = %v, want %q (stderr %q)", loginErr, expectedError, stderr)
+		}
+		stderr += "\nlogin error: " + loginErr.Error()
+	} else if loginErr != nil {
 		t.Fatalf("subprocess auth login: %v (stderr %q)", loginErr, stderr)
 	}
 	if err := os.WriteFile(os.Getenv(authLoginWorkerStderrEnv), []byte(stderr), 0o600); err != nil {
@@ -184,6 +198,10 @@ func TestAuthLoginProcessWorker(t *testing.T) {
 }
 
 func startAuthLoginChildProcess(t *testing.T, configPath string, args ...string) *authLoginChildProcess {
+	return startAuthLoginChildProcessWithExpectedError(t, configPath, "", args...)
+}
+
+func startAuthLoginChildProcessWithExpectedError(t *testing.T, configPath, expectedError string, args ...string) *authLoginChildProcess {
 	t.Helper()
 	encodedArgs, err := json.Marshal(args)
 	if err != nil {
@@ -196,17 +214,18 @@ func startAuthLoginChildProcess(t *testing.T, configPath string, args ...string)
 	child.cmd.Stdout = &child.stdout
 	child.cmd.Stderr = &child.stderr
 	overrides := map[string]string{
-		authLoginWorkerEnv:       "1",
-		authLoginWorkerArgsEnv:   string(encodedArgs),
-		authLoginWorkerStderrEnv: stderrFile,
-		authLoginWorkerConfigEnv: configPath,
-		"PVE_CLI_CONFIG":         configPath,
-		"PVE_CLI_SERVER":         "",
-		"PVE_CLI_OTP":            "",
-		"PVE_CLI_HEADERS":        "",
-		"PVE_CLI_PROFILE":        "",
-		"PVE_CLI_CONTEXT":        "",
-		"PC_TEST_TOTP_PW":        totpPW,
+		authLoginWorkerEnv:              "1",
+		authLoginWorkerArgsEnv:          string(encodedArgs),
+		authLoginWorkerExpectedErrorEnv: expectedError,
+		authLoginWorkerStderrEnv:        stderrFile,
+		authLoginWorkerConfigEnv:        configPath,
+		"PVE_CLI_CONFIG":                configPath,
+		"PVE_CLI_SERVER":                "",
+		"PVE_CLI_OTP":                   "",
+		"PVE_CLI_HEADERS":               "",
+		"PVE_CLI_PROFILE":               "",
+		"PVE_CLI_CONTEXT":               "",
+		"PC_TEST_TOTP_PW":               totpPW,
 	}
 	for _, entry := range os.Environ() {
 		key, _, _ := strings.Cut(entry, "=")
@@ -222,13 +241,19 @@ func startAuthLoginChildProcess(t *testing.T, configPath string, args ...string)
 		t.Fatalf("start auth login worker: %v", err)
 	}
 	t.Cleanup(func() {
-		if !child.waited {
-			child.cancel()
-			_ = child.cmd.Wait()
-			child.waited = true
-		}
+		_ = child.cancelAndWait()
 	})
 	return child
+}
+
+func (p *authLoginChildProcess) cancelAndWait() error {
+	if p.waited {
+		return nil
+	}
+	p.cancel()
+	err := p.cmd.Wait()
+	p.waited = true
+	return err
 }
 
 func (p *authLoginChildProcess) wait(timeout time.Duration) error {
@@ -661,6 +686,68 @@ func TestAuthLoginRestoresPreviousCredentialWhenConfigSaveFails(t *testing.T) {
 	}
 }
 
+func TestAuthLoginTFAFailureAfterVerificationDoesNotPublishTicket(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		fail func(t *testing.T) error
+	}{
+		{
+			name: "lock acquisition",
+			fail: func(t *testing.T) error {
+				original := tryLoginCredentialFileLock
+				failure := errors.New("injected lock acquisition failure")
+				tryLoginCredentialFileLock = func(context.Context, *flock.Flock, time.Duration) (bool, error) {
+					return false, failure
+				}
+				t.Cleanup(func() { tryLoginCredentialFileLock = original })
+				return failure
+			},
+		},
+		{
+			name: "account lookup",
+			fail: func(t *testing.T) error {
+				original := getLoginCredential
+				failure := errors.New("injected account lookup failure")
+				getLoginCredential = func(service, account string) (string, error) {
+					if service == keyringCredentialService {
+						return "", failure
+					}
+					return original(service, account)
+				}
+				t.Cleanup(func() { getLoginCredential = original })
+				return failure
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			totpEnv(t)
+			noTTY(t)
+			ts := newTOTPServer(t)
+			cache := auth.NewKeyringTicketCache(keyringService, "pve", ts.URL, totpUser)
+			previous := auth.CachedTicket{User: totpUser, Ticket: "PVE:prior-ticket", Issued: time.Now()}
+			cache.Save(previous)
+			injectedFailure := tc.fail(t)
+
+			_, err := runCLI(t, totpLogin(ts, "--otp", totpCode)...)
+			if err == nil || !strings.Contains(err.Error(), injectedFailure.Error()) {
+				t.Fatalf("auth login error = %v, want injected failure %q", err, injectedFailure)
+			}
+			if got := ts.loginLog(); got != "password,challenge" {
+				t.Fatalf("ticket requests = %q, want successful password and TFA verification", got)
+			}
+			if got, ok := cache.Load(); !ok || got.Ticket != previous.Ticket {
+				t.Errorf("failed post-verification transaction changed prior ticket cache: %+v (loaded=%t)", got, ok)
+			}
+			f, err := config.Load(config.DefaultPath())
+			if err != nil {
+				t.Fatal(err)
+			} else if profile, exists := f.Profiles["tfa"]; exists {
+				t.Errorf("failed login committed a profile: %+v", profile)
+			}
+		})
+	}
+}
+
 func TestAuthLoginPreservesOrBindsSavedHeaderEndpoint(t *testing.T) {
 	noTTY(t)
 	t.Setenv("PVE_CLI_HEADERS", "")
@@ -716,14 +803,15 @@ func TestAuthLoginPreservesOrBindsSavedHeaderEndpoint(t *testing.T) {
 
 func TestAuthLoginReloadsHeadersBeforeSaving(t *testing.T) {
 	for _, tc := range []struct {
-		name          string
-		removeHeader  bool
-		rebindSkipped bool
-		wantRouteWarn bool
+		name            string
+		removeHeader    bool
+		rebindSkipped   bool
+		wantRouteWarn   bool
+		wantCommitError string
 	}{
-		{name: "changed route warns", removeHeader: true, wantRouteWarn: true},
+		{name: "changed unverified route aborts", removeHeader: true, wantCommitError: "saved header route changed during login"},
 		{name: "unchanged route is quiet"},
-		{name: "rebound skipped route warns", rebindSkipped: true, wantRouteWarn: true},
+		{name: "rebound skipped route aborts safely", rebindSkipped: true, wantCommitError: "saved header route changed during login"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			totpEnv(t)
@@ -775,14 +863,13 @@ func TestAuthLoginReloadsHeadersBeforeSaving(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			child := startAuthLoginChildProcess(t, path, "auth", "login", ts.URL, "--user", totpUser,
+			child := startAuthLoginChildProcessWithExpectedError(t, path, tc.wantCommitError, "auth", "login", ts.URL, "--user", totpUser,
 				"--password-ref", "env:PC_TEST_TOTP_PW", "--profile", "tfa", "--otp", totpCode,
 				"--fingerprint", "sha256:"+strings.Repeat("ab", 32))
 			select {
 			case <-entered:
 			case <-time.After(5 * time.Second):
-				child.cancel()
-				if err := child.wait(5 * time.Second); err != nil {
+				if err := child.cancelAndWait(); err != nil {
 					t.Fatalf("ticket verification did not reach the server; child exit: %v, stderr: %s", err, child.stderr.String())
 				}
 				t.Fatal("ticket verification did not reach the server")
@@ -847,7 +934,10 @@ func TestAuthLoginReloadsHeadersBeforeSaving(t *testing.T) {
 					t.Errorf("missing initial skipped-header warning: %q", stderr)
 				}
 			}
-			hasRouteWarning := strings.Contains(stderr, "saved header route changed during login")
+			if tc.wantCommitError != "" && !strings.Contains(stderr, "login error: "+tc.wantCommitError) {
+				t.Errorf("missing retry-login error for unverified concurrent route: %q", stderr)
+			}
+			hasRouteWarning := strings.Contains(stderr, "[pc] warning: the saved header route changed during login")
 			if hasRouteWarning != tc.wantRouteWarn {
 				t.Errorf("route warning presence = %t, want %t; stderr=%q", hasRouteWarning, tc.wantRouteWarn, stderr)
 			}
@@ -908,8 +998,7 @@ func TestAuthLoginConcurrentHeaderEditMatchingOverrideDoesNotWarn(t *testing.T) 
 	select {
 	case <-entered:
 	case <-time.After(5 * time.Second):
-		child.cancel()
-		_ = child.wait(5 * time.Second)
+		_ = child.cancelAndWait()
 		t.Fatal("ticket verification did not reach the server")
 	}
 	if _, err := runCLI(t, "config", "header", "set", "X-Login-Route: route-b"); err != nil {

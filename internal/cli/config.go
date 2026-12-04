@@ -121,7 +121,7 @@ func newConfigHeaderCmd(a *app) *cobra.Command {
 		Short: "List header names on the selected profile",
 		Args:  cobra.NoArgs,
 		RunE: func(_ *cobra.Command, _ []string) error {
-			_, _, profile, err := selectedHeaderProfile(a)
+			_, _, profile, err := selectedHeaderProfile(a, config.DefaultPath())
 			if err != nil {
 				return err
 			}
@@ -182,8 +182,9 @@ func newConfigHeaderCmd(a *app) *cobra.Command {
 		Short: "Set a custom header on the selected profile",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(_ *cobra.Command, args []string) error {
-			return withLoginCredentialLock(func() error {
-				f, profileName, profile, err := selectedHeaderProfile(a)
+			path := config.DefaultPath()
+			return withLoginCredentialConfigLock(path, func() error {
+				f, profileName, profile, err := selectedHeaderProfile(a, path)
 				if err != nil {
 					return err
 				}
@@ -206,7 +207,7 @@ func newConfigHeaderCmd(a *app) *cobra.Command {
 				profile.Headers = headers
 				profile.HeadersServer = normalizedHeaderEndpoint(profile.Provider, profile.Server)
 				f.Profiles[profileName] = profile
-				return config.Save(config.DefaultPath(), f)
+				return config.Save(path, f)
 			})
 		},
 	}
@@ -219,8 +220,9 @@ func newConfigHeaderCmd(a *app) *cobra.Command {
 			Short: "Remove a custom header (idempotent if absent)",
 			Args:  cobra.ExactArgs(1),
 			RunE: func(_ *cobra.Command, args []string) error {
-				return withLoginCredentialLock(func() error {
-					f, profileName, profile, err := selectedHeaderProfile(a)
+				path := config.DefaultPath()
+				return withLoginCredentialConfigLock(path, func() error {
+					f, profileName, profile, err := selectedHeaderProfile(a, path)
 					if err != nil {
 						return err
 					}
@@ -242,7 +244,7 @@ func newConfigHeaderCmd(a *app) *cobra.Command {
 						profile.HeadersServer = ""
 					}
 					f.Profiles[profileName] = profile
-					return config.Save(config.DefaultPath(), f)
+					return config.Save(path, f)
 				})
 			},
 		},
@@ -250,8 +252,7 @@ func newConfigHeaderCmd(a *app) *cobra.Command {
 	return cmd
 }
 
-func selectedHeaderProfile(a *app) (*config.File, string, config.Profile, error) {
-	path := config.DefaultPath()
+func selectedHeaderProfile(a *app, path string) (*config.File, string, config.Profile, error) {
 	f, err := config.Load(path)
 	if err != nil {
 		return nil, "", config.Profile{}, err
@@ -295,9 +296,10 @@ func newConfigSetCmd() *cobra.Command {
 		Args:    cobra.ExactArgs(2),
 		RunE: func(_ *cobra.Command, args []string) error {
 			var clearedHeaders bool
-			if err := withLoginCredentialLock(func() error {
+			path := config.DefaultPath()
+			if err := withLoginCredentialConfigLock(path, func() error {
 				var err error
-				clearedHeaders, err = config.SetValue(config.DefaultPath(), args[0], args[1])
+				clearedHeaders, err = config.SetValue(path, args[0], args[1])
 				return err
 			}); err != nil {
 				return err
@@ -318,8 +320,8 @@ func newConfigInitCmd() *cobra.Command {
 		Short: "Write a starter config file",
 		Args:  cobra.NoArgs,
 		RunE: func(*cobra.Command, []string) error {
-			return withLoginCredentialLock(func() error {
-				path := config.DefaultPath()
+			path := config.DefaultPath()
+			return withLoginCredentialConfigLock(path, func() error {
 				if _, err := os.Stat(path); err == nil && !force {
 					return fmt.Errorf("config already exists at %s (use --force to overwrite)", path)
 				}
@@ -378,15 +380,16 @@ func newContextCmd(a *app) *cobra.Command {
 		&cobra.Command{
 			Use: "use <name>", Short: "Set the current context", Args: cobra.ExactArgs(1),
 			RunE: func(_ *cobra.Command, args []string) error {
-				return withLoginCredentialLock(func() error {
-					f, err := config.Load(config.DefaultPath())
+				path := config.DefaultPath()
+				return withLoginCredentialConfigLock(path, func() error {
+					f, err := config.Load(path)
 					if err != nil {
 						return err
 					}
 					if _, ok := f.Contexts[args[0]]; !ok {
 						return fmt.Errorf("context %q not found", args[0])
 					}
-					_, err = config.SetValue(config.DefaultPath(), "current_context", args[0])
+					_, err = config.SetValue(path, "current_context", args[0])
 					return err
 				})
 			},
@@ -597,7 +600,7 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 
 			warnedHeadersMismatch := false
 			var ticketVerification ticketVerificationResult
-			var ticketVerificationInitialSavedRoute, ticketVerificationEffectiveRoute loginHeaderRoute
+			var ticketVerificationInitialCommittedRoute, ticketVerificationEffectiveRoute loginHeaderRoute
 			if auth.Type == "ticket" {
 				existing := f.Profiles[profile]
 				profileHeaders := existing.Headers
@@ -614,7 +617,7 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 				if err != nil {
 					return err
 				}
-				ticketVerificationInitialSavedRoute = newLoginHeaderRoute(provider, server, normalizedProfileHeaders)
+				ticketVerificationInitialCommittedRoute = newLoginHeaderRoute(provider, server, normalizedProfileHeaders)
 				ticketVerificationEffectiveRoute = newLoginHeaderRoute(provider, server, headers)
 				ticketVerification, err = verifyTicketLogin(cmd.Context(), provider, server, user, cred, otp, otpRef, fingerprint, insecure, headers)
 				if err != nil {
@@ -625,9 +628,10 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 			// Coordinate the final config/keyring transaction with the per-user
 			// advisory lock. Operation-unique credential accounts remain isolated
 			// even if another process cannot share these lock inodes. Reload after
-			// verification so concurrent header edits are preserved, then stage,
-			// save, and commit the numeric generation.
-			err = commitLoginProfile(path, profile, cred, auth, func(f *config.File, savedAuth config.AuthConfig) {
+			// verification so safe concurrent header edits are preserved; reject a
+			// changed route unless that exact route was verified before staging and
+			// saving the credential.
+			err = commitLoginProfile(path, profile, cred, auth, func(f *config.File, savedAuth config.AuthConfig) error {
 				if f.Profiles == nil {
 					f.Profiles = map[string]config.Profile{}
 				}
@@ -657,12 +661,11 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 						committedHeaders = nil
 					}
 					committedRoute := newLoginHeaderRoute(provider, server, committedHeaders)
-					if !sameLoginHeaderRoute(committedRoute, ticketVerificationInitialSavedRoute) &&
-						!sameLoginHeaderRoute(committedRoute, ticketVerificationEffectiveRoute) {
-						fmt.Fprintf(stderrWriter(), "[pc] warning: the saved header route changed during login; ticket verification applied to the previous route; re-run `pc auth login` to verify the current route\n")
+					concurrentRouteChange := !sameLoginHeaderRoute(committedRoute, ticketVerificationInitialCommittedRoute)
+					if concurrentRouteChange && !sameLoginHeaderRoute(committedRoute, ticketVerificationEffectiveRoute) {
+						return fmt.Errorf("saved header route changed during login and differs from the route verified; re-run `pc auth login` to verify the current route before committing credentials")
 					}
-					if !sameLoginHeaderRoute(ticketVerificationEffectiveRoute, committedRoute) &&
-						!sameLoginHeaderRoute(ticketVerificationEffectiveRoute, ticketVerificationInitialSavedRoute) {
+					if !concurrentRouteChange && !sameLoginHeaderRoute(ticketVerificationEffectiveRoute, committedRoute) {
 						fmt.Fprintf(stderrWriter(), "[pc] warning: ticket verification used custom headers from --header/PVE_CLI_HEADERS that are not saved in the profile; later commands without those overrides will use the saved route; re-run `pc auth login` without those overrides to verify the saved route\n")
 					}
 				}
@@ -682,6 +685,7 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 				f.Profiles[profile] = prof
 				f.Contexts[profile] = config.Context{Profile: profile}
 				f.CurrentContext = profile
+				return nil
 			})
 			if err != nil {
 				return err

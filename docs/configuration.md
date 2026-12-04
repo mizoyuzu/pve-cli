@@ -199,19 +199,28 @@ locks in private directories named
 OS-owned shared temp roots: `/tmp` then `/var/tmp` on Linux and most Unix
 systems; `/private/tmp` then `/private/var/tmp` on macOS; and the system Windows
 `Temp` directory followed by `ProgramData\Temp` when that directory is present
-and OS-owned. It never uses `TMPDIR`/`TMP`/`TEMP`, the session-dependent
-`/run/user/<uid>` directory, the account home, XDG config home, or the config
-file path. The Linux roots therefore stay the same whether a user session's
-runtime directory exists or not. Each process locks every candidate where it
-can safely establish its private, owner-verified lock directory, in that fixed
-order. This keeps processes mutually excluded when one candidate is blocked
-and a later candidate is used, or when an earlier candidate becomes available
-later, provided those processes resolve the candidate paths to the same inodes.
-Different mount namespaces can expose different inodes at identical paths, so
-these advisory locks are best-effort coordination for config edits and the
+and OS-owned. These system-wide candidates never use `TMPDIR`/`TMP`/`TEMP`, the
+session-dependent `/run/user/<uid>` directory, the account home, XDG config home,
+or the config path. The Linux roots therefore stay the same whether a user
+session's runtime directory exists or not. Each process locks every candidate
+where it can safely establish its private, owner-verified lock directory, in
+deterministic path order. This keeps processes mutually excluded when one
+candidate is blocked and a later candidate is used, or when an earlier candidate
+becomes available later, provided those processes resolve the candidate paths to
+the same inodes.
+
+In addition, every login and CLI config read-modify-write command locks a
+persistent sibling file (`.<config-file>.pve-cli.lock`) in that config file's
+directory. This coordinates cooperating writers to the same YAML even when
+their temporary namespaces expose different system-lock inodes. Distinct config
+files do not share this local lock and rely on operation-unique keyring accounts
+for credential safety. System and config-file lock paths are acquired in sorted
+order. Different mount namespaces can still expose different inodes at identical
+paths, so system-wide advisory locks remain best-effort coordination for the
 numeric high-water mark—not the correctness boundary for keyring credential
-uniqueness. The random account nonce provides that isolation. The lock is held
-through keyring writes, config saves, rollback, and the high-water update.
+uniqueness. The random account nonce provides that isolation. Login holds both
+lock sets through keyring writes, config saves, rollback, and the high-water
+update.
 Same-process transactions are gated before opening the OS
 locks, which is necessary for process-associated `fcntl` locks. Acquisition is
 bounded to 30 seconds; if another login/config edit still holds a lock, the
@@ -275,9 +284,11 @@ ticket cache only after the profile/config commit succeeds. A failed lock,
 keyring lookup, or config save discards the staged ticket and leaves any prior
 cached ticket untouched.
 If profile headers or their endpoint binding change while ticket verification
-is in progress, login keeps the reloaded headers and warns only when the
-committed effective route differs from the route that was verified. A concurrent
-header edit that saves exactly the route already verified needs no warning.
+is in progress, login preserves the reloaded headers only when their effective
+route matches the route that was verified. A concurrent change to a different,
+unverified route aborts the profile commit and asks you to retry login. A
+concurrent header edit that saves exactly the route already verified needs no
+warning.
 If `--header` or `PVE_CLI_HEADERS` changes the route and that override remains
 unsaved after the commit, login warns; later commands without those overrides
 use the saved profile route. Re-run `pc auth login` without the overrides to

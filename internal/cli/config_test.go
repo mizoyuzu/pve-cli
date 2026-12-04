@@ -807,10 +807,11 @@ func TestConfigHeaderEditsSerializeWithLoginCommit(t *testing.T) {
 				defer close(loginDone)
 				loginResult <- commitLoginProfileWithSave(
 					path, "home", "login-secret", config.AuthConfig{Type: "token", TokenID: "svc@pve!cli"},
-					func(f *config.File, auth config.AuthConfig) {
+					func(f *config.File, auth config.AuthConfig) error {
 						profile := f.Profiles["home"]
 						profile.Auth = auth
 						f.Profiles["home"] = profile
+						return nil
 					},
 					func(path string, f *config.File) error {
 						close(loginAtSave)
