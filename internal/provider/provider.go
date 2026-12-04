@@ -102,7 +102,7 @@ func NewClient(s *config.Settings, debug bool) (*transport.Client, error) {
 		if err != nil {
 			return nil, err
 		}
-		t, err := auth.NewProviderTicket(s.Provider, KeyringService, s.Server, s.User, s.Secret, hc)
+		t, err := auth.NewProviderTicket(s.Provider, KeyringService, s.Server, s.User, s.Secret, hc, config.HeadersFingerprint(s.Headers))
 		if err != nil {
 			return nil, err
 		}

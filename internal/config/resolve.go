@@ -219,7 +219,7 @@ func Resolve(f *File, ov Overrides) (*Settings, error) {
 	s.Server = WithDefaultPort(s.Provider, s.Server)
 	var profileHeaders Headers
 	if profName != "" && len(sel.prof.Headers) > 0 {
-		if SameServer(s.Provider, sel.prof.Server, s.Server) {
+		if SameServerFor(sel.prof.Provider, sel.prof.Server, s.Provider, s.Server) {
 			profileHeaders = sel.prof.Headers
 		} else {
 			warnProfileHeadersSkipped(ov.Warn, profName, sel.prof.Server, s.Server)
@@ -235,12 +235,19 @@ func Resolve(f *File, ov Overrides) (*Settings, error) {
 // PBSDefaultPort is the port Proxmox Backup Server's API listens on.
 const PBSDefaultPort = "8007"
 
-// SameServer reports whether two server URLs identify the same API endpoint.
-// It follows the endpoint implied by the URL as dialed: omitted HTTPS/HTTP
-// ports resolve to 443/80 for PVE/PDM, while PBS uses its configured API port,
-// 8007, regardless of scheme. Trailing slashes are ignored.
+// SameServerFor reports whether two server URLs identify the same API endpoint,
+// interpreting each URL with its own provider's default port. Trailing slashes
+// are ignored.
+func SameServerFor(providerA, a, providerB, b string) bool {
+	return sameServerEndpoint(providerA, a, providerB, b)
+}
+
+// SameServer reports whether two server URLs identify the same API endpoint
+// for one provider. It follows the endpoint implied by the URL as dialed:
+// omitted HTTPS/HTTP ports resolve to 443/80 for PVE/PDM, while PBS uses its
+// configured API port, 8007, regardless of scheme. Trailing slashes are ignored.
 func SameServer(provider, a, b string) bool {
-	return sameServerEndpoint(provider, a, provider, b)
+	return SameServerFor(provider, a, provider, b)
 }
 
 func sameServerEndpoint(providerA, a, providerB, b string) bool {

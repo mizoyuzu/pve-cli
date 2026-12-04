@@ -200,6 +200,32 @@ func TestResolveSkipsProfileHeadersWhenServerOverrideDiffers(t *testing.T) {
 	}
 }
 
+func TestResolveSkipsProfileHeadersWhenProviderOverrideChangesEndpoint(t *testing.T) {
+	t.Setenv("PVE_CLI_HEADERS", "")
+	f := baseFile()
+	p := f.Profiles["homelab"]
+	p.Server = "https://host"
+	p.Headers = Headers{"X-Saved": "must-not-send"}
+	f.Profiles["homelab"] = p
+	var warning bytes.Buffer
+
+	s, err := Resolve(f, Overrides{Provider: "pbs", Warn: &warning})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Provider != "pbs" || s.Server != "https://host:8007" {
+		t.Fatalf("effective endpoint = %s %s, want pbs https://host:8007", s.Provider, s.Server)
+	}
+	if _, ok := s.Headers["X-Saved"]; ok {
+		t.Errorf("saved pve header was sent to the pbs endpoint: %#v", s.Headers)
+	}
+	for _, want := range []string{"saved headers", "were not sent", "https://host:8007", "https://host"} {
+		if !strings.Contains(warning.String(), want) {
+			t.Errorf("warning %q does not contain %q", warning.String(), want)
+		}
+	}
+}
+
 func TestSameServerNormalizesDefaultPortAndTrailingSlash(t *testing.T) {
 	cases := []struct {
 		provider, a, b string
@@ -245,6 +271,15 @@ func TestSameServerEndpointUsesEachProvidersDefaults(t *testing.T) {
 		if got := sameServerEndpoint(tc.providerA, tc.serverA, tc.providerB, tc.serverB); got != tc.want {
 			t.Errorf("sameServerEndpoint(%q, %q, %q, %q) = %t, want %t", tc.providerA, tc.serverA, tc.providerB, tc.serverB, got, tc.want)
 		}
+	}
+}
+
+func TestSameServerForUsesEachProvidersDefaults(t *testing.T) {
+	if SameServerFor("pbs", "https://host", "pve", "https://host") {
+		t.Fatal("PBS https://host (:8007) and PVE https://host (:443) must differ")
+	}
+	if !SameServerFor("pve", "https://host", "pdm", "https://host:443") {
+		t.Fatal("equivalent PVE/PDM endpoints should match")
 	}
 }
 

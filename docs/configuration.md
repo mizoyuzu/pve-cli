@@ -63,6 +63,9 @@ profiles:
 
 `pc config set` accepts dotted keys and coerces scalar types
 (`pc config set profiles.homelab.rate_limit.qps 10`).
+`pc config set` rejects direct `profiles.<name>.headers.*` writes in favor of
+`pc config header set`; persisted two-factor ticket-cache entries are scoped to
+the effective custom-header route when headers are set.
 
 ## Custom HTTP headers
 

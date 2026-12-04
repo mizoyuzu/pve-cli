@@ -180,6 +180,46 @@ func TestSetValueKeepsHeadersForNonServerKey(t *testing.T) {
 	}
 }
 
+func TestSetValueRejectsDirectProfileHeaderWrites(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	writeProfileWithHeaders(t, path, "https://pve.example", "pve")
+
+	for _, dotted := range []string{
+		"profiles.home.headers",
+		"profiles.home.headers.X-Request-Source",
+		"profiles.home.headers.Authorization",
+	} {
+		t.Run(dotted, func(t *testing.T) {
+			if _, err := SetValue(path, dotted, "overwritten"); err == nil || !strings.Contains(err.Error(), "pc config header set") {
+				t.Fatalf("SetValue(%q) error = %v, want header-management guidance", dotted, err)
+			}
+		})
+	}
+
+	f, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := f.Profiles["home"].Headers["X-Request-Source"]; got != "source-pc" {
+		t.Errorf("rejected write changed the header to %q", got)
+	}
+}
+
+func TestSetValueStillWritesNonHeaderProfileKeys(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	writeProfileWithHeaders(t, path, "https://pve.example", "pve")
+	if _, err := SetValue(path, "profiles.home.defaults.output", "json"); err != nil {
+		t.Fatalf("SetValue(non-header key): %v", err)
+	}
+	got, err := GetValue(path, "profiles.home.defaults.output")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "json" {
+		t.Errorf("output = %q, want json", got)
+	}
+}
+
 func TestGetValueRedactsAggregateSecretsAndSensitiveHeaders(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	writeProfileWithHeaders(t, path, "https://pve.example", "pve")

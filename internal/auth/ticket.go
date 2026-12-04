@@ -123,15 +123,15 @@ func CookieNameFor(provider string) string {
 
 // NewProviderTicket is the single construction point for a backend's ticket
 // provider: it applies the backend's cookie name and the keyring ticket cache
-// (keyed by provider, user and server), so `pc auth login` and the runtime
-// client always cache and replay the same cookie.
-func NewProviderTicket(provider, service, baseURL, user, password string, client *http.Client) (*TicketProvider, error) {
+// (keyed by provider, user, server, and optionally routing headers), so
+// `pc auth login` and the runtime client always cache and replay the same cookie.
+func NewProviderTicket(provider, service, baseURL, user, password string, client *http.Client, route ...string) (*TicketProvider, error) {
 	t, err := NewTicket(baseURL, user, password, client)
 	if err != nil {
 		return nil, err
 	}
 	t.CookieName = CookieNameFor(provider)
-	t.Cache = NewKeyringTicketCache(service, provider, baseURL, user)
+	t.Cache = NewKeyringTicketCache(service, provider, baseURL, user, route...)
 	return t, nil
 }
 

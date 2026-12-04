@@ -3,6 +3,7 @@ package cli
 import (
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -220,6 +221,165 @@ func TestAuthLoginChangedServerSkipsAndClearsSavedHeaders(t *testing.T) {
 	}
 	if len(f.Profiles["tfa"].Headers) != 0 {
 		t.Errorf("old-server headers were persisted on new profile: %#v", f.Profiles["tfa"].Headers)
+	}
+}
+
+func TestAuthLoginProviderOverrideSkipsHeadersFromDifferentProviderEndpoint(t *testing.T) {
+	totpEnv(t)
+	noTTY(t)
+	t.Setenv("PVE_CLI_HEADERS", "")
+	path := config.DefaultPath()
+	if err := config.Save(path, &config.File{
+		CurrentContext: "tfa",
+		Contexts:       map[string]config.Context{"tfa": {Profile: "tfa"}},
+		Profiles: map[string]config.Profile{
+			"tfa": {
+				Provider: "pbs", Server: "https://same.example",
+				Auth:    config.AuthConfig{Type: "ticket", User: totpUser},
+				Headers: config.Headers{"X-Login-Route": "pbs-gateway"},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var err error
+	stderr := captureStderr(t, func() {
+		_, err = runCLI(t, "auth", "login", "https://same.example", "--provider", "pve",
+			"--user", totpUser, "--password-ref", "env:PC_TEST_TOTP_PW", "--profile", "tfa",
+			"--fingerprint", "sha256:"+strings.Repeat("ab", 32))
+	})
+	if err != nil {
+		t.Fatalf("auth login with provider override: %v", err)
+	}
+	if !strings.Contains(stderr, "saved headers") || !strings.Contains(stderr, "were not sent") {
+		t.Errorf("expected a provider-endpoint header warning, got %q", stderr)
+	}
+	f, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := f.Profiles["tfa"].Provider; got != "pve" {
+		t.Errorf("saved provider = %q, want pve", got)
+	}
+	if got := f.Profiles["tfa"].Headers; len(got) != 0 {
+		t.Errorf("PBS headers were retained for the PVE endpoint: %#v", got)
+	}
+}
+
+func TestAuthLoginTicketCacheIsScopedToEffectiveHeaderRoute(t *testing.T) {
+	totpEnv(t)
+	noTTY(t)
+	t.Setenv("PVE_CLI_HEADERS", "")
+	ts := newTOTPServer(t)
+	path := config.DefaultPath()
+	if err := config.Save(path, &config.File{
+		CurrentContext: "tfa",
+		Contexts:       map[string]config.Context{"tfa": {Profile: "tfa"}},
+		Profiles: map[string]config.Profile{
+			"tfa": {
+				Provider: "pve", Server: ts.URL,
+				Auth:    config.AuthConfig{Type: "ticket", User: totpUser},
+				Headers: config.Headers{"X-Login-Route": "route-a"},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := runCLI(t, totpLogin(ts, "--otp", totpCode, "--fingerprint", "sha256:"+strings.Repeat("ab", 32))...); err != nil {
+		t.Fatalf("auth login with route A: %v", err)
+	}
+	routeA := config.Headers{"X-Login-Route": "route-a"}
+	fingerprintA := config.HeadersFingerprint(routeA)
+	if _, ok := auth.NewKeyringTicketCache(keyringService, "pve", ts.URL, totpUser, fingerprintA).Load(); !ok {
+		t.Fatal("auth login did not cache a ticket for route A")
+	}
+
+	f, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile := f.Profiles["tfa"]
+	profile.Headers = config.Headers{"X-Login-Route": "route-b"}
+	f.Profiles["tfa"] = profile
+	if err := config.Save(path, f); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = runCLI(t, "raw", "version")
+	if err == nil || !strings.Contains(err.Error(), "no valid ticket is cached") {
+		t.Fatalf("route B should not reuse route A's ticket; error = %v", err)
+	}
+	if got := ts.loginLog(); got != "password,challenge,password" {
+		t.Errorf("login sequence = %q, want fresh route-B password attempt", got)
+	}
+	fingerprintB := config.HeadersFingerprint(config.Headers{"X-Login-Route": "route-b"})
+	if _, ok := auth.NewKeyringTicketCache(keyringService, "pve", ts.URL, totpUser, fingerprintB).Load(); ok {
+		t.Error("a failed route-B login must not create a route-B cached ticket")
+	}
+}
+
+func TestAuthLoginRestoresPreviousCredentialWhenConfigSaveFails(t *testing.T) {
+	keyring.MockInit()
+	noTTY(t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	t.Setenv("PVE_CLI_CONFIG", path)
+	t.Setenv("PVE_CLI_OTP", "")
+	t.Setenv("PVE_CLI_HEADERS", "")
+	t.Setenv("PC_TEST_TOTP_PW", totpPW)
+	t.Setenv("PVE_CLI_PROFILE", "")
+	t.Setenv("PVE_CLI_CONTEXT", "")
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	if err := keyring.Set(keyringService, "lab", "old-password"); err != nil {
+		t.Fatal(err)
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api2/json/access/ticket", func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		switch {
+		case r.PostForm.Get("password") == totpPW:
+			_, _ = w.Write([]byte(`{"data":{"username":"ops@pve","ticket":"PVE:!tfa!challenge:6560A2B1::s","NeedTFA":1}}`))
+		case r.PostForm.Get("tfa-challenge") != "" && r.PostForm.Get("password") == "totp:"+totpCode:
+			if err := os.Chmod(dir, 0o500); err != nil {
+				http.Error(w, "chmod config directory", http.StatusInternalServerError)
+				return
+			}
+			_, _ = w.Write([]byte(`{"data":{"username":"ops@pve","ticket":"PVE:ops@pve:6560A2B1::full","CSRFPreventionToken":"c"}}`))
+		default:
+			http.Error(w, "authentication failure", http.StatusUnauthorized)
+		}
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+	if err := config.Save(path, &config.File{Profiles: map[string]config.Profile{
+		"lab": {
+			Provider: "pve", Server: "https://old.example:8006",
+			Auth: config.AuthConfig{Type: "ticket", User: totpUser, SecretRef: "keyring://pve-cli/lab"},
+		},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := runCLI(t, "auth", "login", ts.URL, "--user", totpUser, "--password-ref", "env:PC_TEST_TOTP_PW",
+		"--otp", totpCode, "--profile", "lab", "--fingerprint", "sha256:"+strings.Repeat("ab", 32))
+	if err == nil || !strings.Contains(err.Error(), "permission denied") {
+		t.Fatalf("auth login should fail when config cannot be saved, got %v", err)
+	}
+	if chmodErr := os.Chmod(dir, 0o700); chmodErr != nil {
+		t.Fatal(chmodErr)
+	}
+	if got, getErr := keyring.Get(keyringService, "lab"); getErr != nil || got != "old-password" {
+		t.Errorf("keyring credential after failed save = %q, %v; want old-password", got, getErr)
+	}
+	f, loadErr := config.Load(path)
+	if loadErr != nil {
+		t.Fatal(loadErr)
+	}
+	if got := f.Profiles["lab"].Server; got != "https://old.example:8006" {
+		t.Errorf("failed save changed the old profile server to %q", got)
 	}
 }
 

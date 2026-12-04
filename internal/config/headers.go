@@ -1,11 +1,14 @@
 package config
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net/http"
 	"net/textproto"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -18,6 +21,36 @@ var reservedHeaders = map[string]struct{}{
 
 // Headers is the transport-neutral representation of custom HTTP headers.
 type Headers map[string]string
+
+// HeadersFingerprint returns a stable SHA-256 fingerprint of header names and
+// values. Header names are lowercased and sorted before hashing; length-prefixed
+// fields keep the encoding unambiguous. An empty header map has no fingerprint.
+func HeadersFingerprint(headers Headers) string {
+	if len(headers) == 0 {
+		return ""
+	}
+	type pair struct{ name, value string }
+	pairs := make([]pair, 0, len(headers))
+	for name, value := range headers {
+		pairs = append(pairs, pair{name: strings.ToLower(name), value: value})
+	}
+	sort.Slice(pairs, func(i, j int) bool {
+		if pairs[i].name == pairs[j].name {
+			return pairs[i].value < pairs[j].value
+		}
+		return pairs[i].name < pairs[j].name
+	})
+	h := sha256.New()
+	for _, header := range pairs {
+		_, _ = h.Write([]byte(strconv.Itoa(len(header.name))))
+		_, _ = h.Write([]byte{':'})
+		_, _ = h.Write([]byte(header.name))
+		_, _ = h.Write([]byte(strconv.Itoa(len(header.value))))
+		_, _ = h.Write([]byte{':'})
+		_, _ = h.Write([]byte(header.value))
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
 
 // SensitiveHeaderName reports whether an HTTP header name commonly carries
 // credentials or other sensitive values that should be redacted in aggregate

@@ -405,7 +405,7 @@ func newConfigTestAuthCmd(a *app) *cobra.Command {
 
 // tfaState describes the persisted two-factor ticket for a ticket profile.
 func tfaState(s *config.Settings) string {
-	c, ok := auth.NewKeyringTicketCache(keyringService, s.Provider, s.Server, s.User).Load()
+	c, ok := auth.NewKeyringTicketCache(keyringService, s.Provider, s.Server, s.User, config.HeadersFingerprint(s.Headers)).Load()
 	otp := ""
 	if s.OTP != "" {
 		otp = "; PVE_CLI_OTP is set"
@@ -532,7 +532,7 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 			if auth.Type == "ticket" {
 				existing := f.Profiles[profile]
 				profileHeaders := existing.Headers
-				if len(profileHeaders) > 0 && !config.SameServer(provider, existing.Server, server) {
+				if len(profileHeaders) > 0 && !config.SameServerFor(existing.Provider, existing.Server, provider, server) {
 					warnProfileHeadersSkipped(profile, existing.Server, server)
 					profileHeaders = nil
 					warnedHeadersMismatch = true
@@ -546,16 +546,12 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 				}
 			}
 
-			if err := keyring.Set(keyringService, profile, cred); err != nil {
-				fmt.Fprintf(os.Stderr, "[pc] keyring unavailable (%v); storing credential in config file\n", err)
-				auth.Secret = cred
-			} else {
-				auth.SecretRef = fmt.Sprintf("keyring://%s/%s", keyringService, profile)
-			}
-
 			// Login may spend time probing TLS or verifying a ticket. Re-read just
 			// before saving so concurrent header edits/removals are preserved rather
 			// than overwritten by the snapshot used for the verification request.
+			// Keep this reload after verification, but before replacing the live
+			// keyring credential, so a config read/parse error cannot strand the old
+			// profile with a credential that no longer matches its settings.
 			f, err = config.Load(path)
 			if err != nil {
 				return err
@@ -568,11 +564,25 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 			}
 			existing := f.Profiles[profile]
 			preservedHeaders := existing.Headers
-			if len(preservedHeaders) > 0 && !config.SameServer(provider, existing.Server, server) {
+			if len(preservedHeaders) > 0 && !config.SameServerFor(existing.Provider, existing.Server, provider, server) {
 				preservedHeaders = nil
 				if auth.Type != "ticket" || !warnedHeadersMismatch {
 					warnProfileHeadersSkipped(profile, existing.Server, server)
 				}
+			}
+
+			previousCredential, previousCredentialErr := keyring.Get(keyringService, profile)
+			keyringSetErr := previousCredentialErr
+			credentialStoredInKeyring := false
+			if previousCredentialErr == nil || errors.Is(previousCredentialErr, keyring.ErrNotFound) {
+				keyringSetErr = keyring.Set(keyringService, profile, cred)
+				credentialStoredInKeyring = keyringSetErr == nil
+			}
+			if keyringSetErr != nil {
+				fmt.Fprintf(os.Stderr, "[pc] keyring unavailable (%v); storing credential in config file\n", keyringSetErr)
+				auth.Secret = cred
+			} else {
+				auth.SecretRef = fmt.Sprintf("keyring://%s/%s", keyringService, profile)
 			}
 
 			prof := config.Profile{
@@ -591,6 +601,17 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 			f.CurrentContext = profile
 
 			if err := config.Save(path, f); err != nil {
+				if credentialStoredInKeyring {
+					var restoreErr error
+					if errors.Is(previousCredentialErr, keyring.ErrNotFound) {
+						restoreErr = keyring.Delete(keyringService, profile)
+					} else {
+						restoreErr = keyring.Set(keyringService, profile, previousCredential)
+					}
+					if restoreErr != nil {
+						fmt.Fprintf(os.Stderr, "[pc] warning: could not restore the previous keyring credential after config save failed: %v\n", restoreErr)
+					}
+				}
 				return err
 			}
 			fmt.Fprintf(os.Stdout, "saved profile %q and set it as the current context (%s)\n", profile, path)
@@ -662,7 +683,7 @@ func verifyTicketLogin(ctx context.Context, provider, server, user, password, ot
 	if err != nil {
 		return err
 	}
-	tp, err := auth.NewProviderTicket(provider, keyringService, server, user, password, hc)
+	tp, err := auth.NewProviderTicket(provider, keyringService, server, user, password, hc, config.HeadersFingerprint(headers))
 	if err != nil {
 		return err
 	}

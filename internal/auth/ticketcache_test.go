@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/zalando/go-keyring"
@@ -15,6 +16,21 @@ func TestKeyringTicketCacheKeyIncludesProvider(t *testing.T) {
 	}
 }
 
+func TestKeyringTicketCacheKeyIncludesOptionalRouteFingerprint(t *testing.T) {
+	legacy := NewKeyringTicketCache("svc", "pve", "https://h/", "u@pam")
+	if got, want := legacy.Key, "ticket:pve:u@pam@https://h"; got != want {
+		t.Errorf("legacy key = %q, want %q", got, want)
+	}
+	if got, want := NewKeyringTicketCache("svc", "pve", "https://h/", "u@pam", "").Key, legacy.Key; got != want {
+		t.Errorf("empty route key = %q, want legacy key %q", got, want)
+	}
+	keyA := NewKeyringTicketCache("svc", "pve", "https://h", "u@pam", "route-a").Key
+	keyB := NewKeyringTicketCache("svc", "pve", "https://h", "u@pam", "route-b").Key
+	if keyA == keyB || !strings.HasSuffix(keyA, "#headers=route-a") {
+		t.Errorf("route-specific keys = %q and %q", keyA, keyB)
+	}
+}
+
 // A ticket cached for one backend is never read for another on the same URL.
 func TestKeyringTicketCacheIsolatesProviders(t *testing.T) {
 	keyring.MockInit()
@@ -24,6 +40,19 @@ func TestKeyringTicketCacheIsolatesProviders(t *testing.T) {
 	}
 	if c, ok := NewKeyringTicketCache("svc", "", "https://h", "u@pam").Load(); !ok || c.Ticket != "T" {
 		t.Errorf("empty provider should mean pve: %+v %v", c, ok)
+	}
+}
+
+func TestKeyringTicketCacheIsolatesHeaderRoutes(t *testing.T) {
+	keyring.MockInit()
+	routeA := NewKeyringTicketCache("svc", "pve", "https://h", "u@pam", "fingerprint-a")
+	routeB := NewKeyringTicketCache("svc", "pve", "https://h", "u@pam", "fingerprint-b")
+	routeA.Save(CachedTicket{User: "u@pam", Ticket: "T"})
+	if _, ok := routeB.Load(); ok {
+		t.Fatal("a ticket saved for route A must not be visible under route B")
+	}
+	if c, ok := routeA.Load(); !ok || c.Ticket != "T" {
+		t.Errorf("route A should still load its ticket: %+v, %v", c, ok)
 	}
 }
 
