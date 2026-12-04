@@ -169,8 +169,8 @@ func NewTicket(baseURL, user, password string, client *http.Client) (*TicketProv
 		// replay the password body to the redirect target.
 		client = &http.Client{
 			Timeout: 30 * time.Second,
-			CheckRedirect: func(req *http.Request, _ []*http.Request) error {
-				return fmt.Errorf("ticket login: refusing to follow redirect to %s", req.URL.Redacted())
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+				return errors.New("ticket login: refusing to follow redirect")
 			},
 		}
 	}

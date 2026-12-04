@@ -50,10 +50,6 @@ var otpPrompter = func(user string) func() (string, error) {
 // before trust-on-first-use performs any network I/O.
 var probeServerCert = transport.ProbeServerCert
 
-// newTicketVerificationHTTPClient lets tests route the portless effective URL
-// to an httptest listener without changing the endpoint used for header binding.
-var newTicketVerificationHTTPClient = transport.NewHTTPClient
-
 func newConfigCmd(a *app) *cobra.Command {
 	cmd := &cobra.Command{Use: "config", Short: "Manage pve-cli configuration"}
 	cmd.AddCommand(
@@ -230,22 +226,29 @@ func newConfigHeaderCmd(a *app) *cobra.Command {
 					if err != nil {
 						return err
 					}
+					changed := false
 					removeName := args[0]
 					canonical, canonicalErr := config.CanonicalHeaderName(removeName, "pc config header remove")
 					for existing := range profile.Headers {
 						if strings.EqualFold(existing, removeName) {
 							delete(profile.Headers, existing)
+							changed = true
 							continue
 						}
 						if canonicalErr == nil {
 							existingCanonical, err := config.CanonicalHeaderName(existing, fmt.Sprintf("profile %q headers", profileName))
 							if err == nil && existingCanonical == canonical {
 								delete(profile.Headers, existing)
+								changed = true
 							}
 						}
 					}
-					if len(profile.Headers) == 0 {
+					if len(profile.Headers) == 0 && profile.HeadersServer != "" {
 						profile.HeadersServer = ""
+						changed = true
+					}
+					if !changed {
+						return nil
 					}
 					f.Profiles[profileName] = profile
 					return config.Save(path, f)
@@ -623,7 +626,7 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 				}
 				ticketVerificationInitialCommittedRoute = newLoginHeaderRoute(provider, server, normalizedProfileHeaders)
 				ticketVerificationEffectiveRoute = newLoginHeaderRoute(provider, server, headers)
-				ticketVerification, err = verifyTicketLogin(cmd.Context(), provider, server, user, cred, otp, otpRef, fingerprint, insecure, headers)
+				ticketVerification, err = verifyTicketLogin(cmd.Context(), path, profile, provider, server, user, cred, otp, otpRef, fingerprint, insecure, headers)
 				if err != nil {
 					return err
 				}
@@ -894,27 +897,7 @@ func isDecimalGeneration(generation string) bool {
 	return true
 }
 
-type ticketVerificationResult struct {
-	Verified     bool
-	TFA          bool
-	StagedTicket *pveauth.CachedTicket
-}
-
-// stagedTicketCache captures tickets produced by auth login without publishing
-// them to the reusable OS keyring before the profile transaction commits.
-type stagedTicketCache struct {
-	ticket *pveauth.CachedTicket
-}
-
-func (c *stagedTicketCache) Load() (pveauth.CachedTicket, bool) { return pveauth.CachedTicket{}, false }
-
-func (c *stagedTicketCache) Save(ticket pveauth.CachedTicket) {
-	copy := ticket
-	copy.Cookies = append([]pveauth.CachedCookie(nil), ticket.Cookies...)
-	c.ticket = &copy
-}
-
-func (c *stagedTicketCache) Delete() { c.ticket = nil }
+type ticketVerificationResult = provider.TicketVerificationResult
 
 // verifyTicketLogin performs a ticket login at `auth login` time when a
 // two-factor code was supplied (--otp, --otp-ref, PVE_CLI_OTP) or stdin is a
@@ -922,7 +905,7 @@ func (c *stagedTicketCache) Delete() { c.ticket = nil }
 // saved). TFA tickets are staged in memory and published only after the profile
 // commit succeeds. A server that can't be reached only warns, like the
 // certificate probe. Non-interactive logins without a code stay offline.
-func verifyTicketLogin(ctx context.Context, provider, server, user, password, otp, otpRef, fingerprint string, insecure bool, headers config.Headers) (ticketVerificationResult, error) {
+func verifyTicketLogin(ctx context.Context, path, profileName, providerName, server, user, password, otp, otpRef, fingerprint string, insecure bool, headers config.Headers) (ticketVerificationResult, error) {
 	var result ticketVerificationResult
 	// A TOTP code expires in seconds, so argv is acceptable for it; a typed
 	// response such as recovery:<key> stays valid until used, so warn (§7:
@@ -943,35 +926,40 @@ func verifyTicketLogin(ctx context.Context, provider, server, user, password, ot
 	if otp == "" {
 		otp = os.Getenv("PVE_CLI_OTP")
 	}
-	prompt := otpPrompter(user)
+	var prompt func() (string, error)
+	if otp == "" {
+		prompt = otpPrompter(user)
+	}
 	if otp == "" && prompt == nil {
 		return result, nil
 	}
-	hc, err := newTicketVerificationHTTPClient(transport.TLSConfig{Fingerprint: fingerprint, Insecure: insecure}, 0, config.HeaderFromMap(headers))
-	if err != nil {
-		return result, err
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(otp)), "recovery:") || prompt != nil {
+		if err := preflightLoginCredentialCandidate(path, profileName); err != nil {
+			return result, err
+		}
 	}
-	tp, err := pveauth.NewProviderTicket(provider, keyringService, server, user, password, hc, config.HeadersFingerprint(headers))
+	result, err := provider.VerifyTicketLogin(ctx, provider.TicketVerificationOptions{
+		Provider:    providerName,
+		Server:      server,
+		User:        user,
+		Password:    password,
+		OTP:         otp,
+		Fingerprint: fingerprint,
+		Insecure:    insecure,
+		Headers:     headers,
+		PromptOTP:   prompt,
+	})
 	if err != nil {
-		return result, err
-	}
-	tp.OTP, tp.PromptOTP = otp, prompt
-	cache := &stagedTicketCache{}
-	tp.Cache = cache
-	if err := tp.Refresh(ctx); err != nil {
 		var ae *protocol.APIError
 		if errors.As(err, &ae) {
 			return result, err
 		}
+		if errors.Is(err, transport.ErrRedirectRefused) {
+			fmt.Fprintln(stderrWriter(), "[pc] could not verify the login: the ticket endpoint redirected the credential request; redirects are refused; saving the profile anyway")
+			return ticketVerificationResult{}, nil
+		}
 		fmt.Fprintf(os.Stderr, "[pc] could not verify the login against %s (%v); saving the profile anyway\n", server, err)
-		return result, nil
-	}
-	result.Verified = true
-	result.TFA = tp.TFA()
-	if cache.ticket != nil {
-		staged := *cache.ticket
-		staged.Cookies = append([]pveauth.CachedCookie(nil), cache.ticket.Cookies...)
-		result.StagedTicket = &staged
+		return ticketVerificationResult{}, nil
 	}
 	return result, nil
 }

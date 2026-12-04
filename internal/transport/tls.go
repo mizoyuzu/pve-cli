@@ -70,8 +70,8 @@ func (t headerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
 // The PVE/PDM APIs never redirect; following one could downgrade https→http
 // (Go forwards Authorization/cookies on same-host redirects regardless of
 // scheme) or replay the ticket-login password body on a 307/308.
-func refuseRedirect(req *http.Request, _ []*http.Request) error {
-	return fmt.Errorf("%w to %s", ErrRedirectRefused, req.URL.Redacted())
+func refuseRedirect(_ *http.Request, _ []*http.Request) error {
+	return ErrRedirectRefused
 }
 
 // ErrRedirectRefused is returned (wrapped) when a server answers with a

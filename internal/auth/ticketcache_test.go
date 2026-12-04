@@ -1,6 +1,8 @@
 package auth
 
 import (
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/zalando/go-keyring"
@@ -25,8 +27,39 @@ func TestKeyringTicketCacheKeyIncludesOptionalRouteFingerprint(t *testing.T) {
 	}
 	keyA := NewKeyringTicketCache("svc", "pve", "https://h", "u@pam", "route-a").Key
 	keyB := NewKeyringTicketCache("svc", "pve", "https://h", "u@pam", "route-b").Key
-	if keyA == keyB || keyA != "ticket-headers:7:route-a:pve:u@pam@https://h" {
+	if keyA == keyB || !strings.HasPrefix(keyA, "ticket-headers:v2:") || len(strings.TrimPrefix(keyA, "ticket-headers:v2:")) != 64 {
 		t.Errorf("route-specific keys = %q and %q", keyA, keyB)
+	}
+}
+
+func TestKeyringTicketCacheRoutedKeyPreservesEndpointPathCase(t *testing.T) {
+	upper := NewKeyringTicketCache("svc", "pve", "https://h/Cluster", "u@pam", "same-route")
+	lower := NewKeyringTicketCache("svc", "pve", "https://h/cluster", "u@pam", "same-route")
+	if upper.Key == lower.Key {
+		t.Fatalf("endpoint path case collided in routed cache key %q", upper.Key)
+	}
+
+	keyring.MockInit()
+	upper.Save(CachedTicket{User: "u@pam", Ticket: "upper"})
+	if _, ok := lower.Load(); ok {
+		t.Fatal("a ticket cached for /Cluster must not be visible for /cluster")
+	}
+}
+
+func TestKeyringTicketCacheRoutedKeyDoesNotReadAmbiguousLegacyRoute(t *testing.T) {
+	keyring.MockInit()
+	const (
+		provider = "pve"
+		server   = "https://h"
+		user     = "u@pam"
+		route    = "route-a"
+	)
+	legacyKey := "ticket-headers:" + strconv.Itoa(len(route)) + ":" + route + ":" + provider + ":" + user + "@" + server
+	if err := keyring.Set("svc", legacyKey, `{"user":"u@pam","ticket":"legacy"}`); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := NewKeyringTicketCache("svc", provider, server, user, route).Load(); ok {
+		t.Fatalf("routed cache fell back to ambiguous legacy key: %+v", got)
 	}
 }
 

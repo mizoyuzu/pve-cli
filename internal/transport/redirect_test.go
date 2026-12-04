@@ -59,8 +59,8 @@ func TestTokenClientRefusesRedirect(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = c.DoRaw(context.Background(), &Request{Method: http.MethodGet, Path: "/version"})
-	if err == nil || !strings.Contains(err.Error(), "refusing to follow redirect to "+dst.URL) {
-		t.Fatalf("expected redirect refusal naming %s, got %v", dst.URL, err)
+	if err == nil || !strings.Contains(err.Error(), "refusing to follow redirect") {
+		t.Fatalf("expected redirect refusal, got %v", err)
 	}
 	if *leaked {
 		t.Error("token was sent to the redirect target")

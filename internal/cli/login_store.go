@@ -60,6 +60,10 @@ var tryLoginCredentialFileLock = func(ctx context.Context, lock *flock.Flock, re
 	return lock.TryLockContext(ctx, retry)
 }
 
+// loginCredentialProcessGateAttemptObserver is a test seam that signals when a
+// transaction reaches process-level lock acquisition.
+var loginCredentialProcessGateAttemptObserver func()
+
 // loginCredentialLockPathsLoader is replaceable in tests that simulate
 // processes with different temporary-filesystem namespaces.
 var loginCredentialLockPathsLoader = loginCredentialLockPaths
@@ -84,6 +88,23 @@ var loginCredentialProcessGate = make(chan struct{}, 1)
 // differ; the lock also covers config edits, rollback, and high-water updates.
 func commitLoginProfile(path, profile, credential string, auth config.AuthConfig, update loginProfileUpdate) error {
 	return commitLoginProfileWithSave(path, profile, credential, auth, update, saveLoginProfileConfig)
+}
+
+// preflightLoginCredentialCandidate confirms under the config/keyring lock that
+// a fresh generated credential account can be inspected before a one-time
+// recovery code is sent. The commit path repeats this check under lock immediately
+// before writing so preflight never substitutes for final uniqueness checking.
+func preflightLoginCredentialCandidate(path, profile string) error {
+	return withLoginCredentialConfigLock(path, func() error {
+		f, err := config.Load(path)
+		if err != nil {
+			return err
+		}
+		if _, err := nextUnusedLoginKeyringAccount(f, profile, readLoginKeyringGeneration(profile)); err != nil {
+			return fmt.Errorf("inspect keyring before sending a recovery code: %w", err)
+		}
+		return nil
+	})
 }
 
 // commitLoginProfileWithSave allows tests to inject a failed/overlapping config
@@ -423,6 +444,9 @@ func warnLoginCredentialUnlockFailure(err error) {
 func acquireLoginCredentialProcessGate(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if loginCredentialProcessGateAttemptObserver != nil {
+		loginCredentialProcessGateAttemptObserver()
 	}
 	select {
 	case loginCredentialProcessGate <- struct{}{}:

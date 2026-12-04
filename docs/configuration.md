@@ -275,6 +275,11 @@ recovery key works as `--otp recovery:<key>`:
 pc auth login https://pve1.example:8006 --user ops@pve --otp 123456
 ```
 
+Before sending a recovery key, `auth login` checks under the config/keyring lock
+that a fresh credential account can be inspected. If keyring lookup is
+unavailable, it aborts before the one-time code is sent; it checks uniqueness
+again immediately before storing the credential.
+
 When a code is given (or stdin is a terminal), `auth login` performs the login
 against the server: a wrong password or a rejected code fails with exit code 2
 and saves nothing. A server that can't be reached only warns. Without a code
@@ -295,8 +300,12 @@ use the saved profile route. Re-run `pc auth login` without the overrides to
 verify that saved route.
 
 The password alone can't produce a ticket for a TFA user, so the TFA-confirmed
-ticket is cached in the OS keyring (entry `ticket:<provider>:<user>@<server>` under the
-`pve-cli` service) and reused by later commands. A ticket older than 1 h is
+ticket is cached in the OS keyring and reused by later commands. Headerless
+tickets retain the legacy `ticket:<provider>:<user>@<server>` account. Tickets
+bound to custom headers use `ticket-headers:v2:<sha256>` over length-prefixed
+provider, user, endpoint, and header-fingerprint fields; header values are not
+stored in the account name, and endpoint path case remains significant. A
+ticket older than 1 h is
 renewed by passing it as the password, which keeps the TFA state and does not
 ask for a code; a long-running command renews its in-memory ticket the same
 way and updates the cache; if renewal hits a server error, the still-valid

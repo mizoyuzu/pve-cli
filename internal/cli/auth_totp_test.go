@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,14 +25,16 @@ import (
 
 	"github.com/ciroiriarte/pve-cli/internal/auth"
 	"github.com/ciroiriarte/pve-cli/internal/config"
+	"github.com/ciroiriarte/pve-cli/internal/provider"
 	"github.com/ciroiriarte/pve-cli/internal/transport"
 )
 
 const (
-	totpUser   = "ops@pve"
-	totpPW     = "pw-Zq81"
-	totpCode   = "246810"
-	totpTicket = "PVE:ops@pve:6560A2B1::full"
+	totpUser         = "ops@pve"
+	totpPW           = "pw-Zq81"
+	totpCode         = "246810"
+	totpRecoveryCode = "recovery:single-use-test-code"
+	totpTicket       = "PVE:ops@pve:6560A2B1::full"
 )
 
 // totpServer emulates PVE's TFA login and a /version endpoint that only
@@ -67,7 +70,7 @@ func newTOTPServerWithTLS(t *testing.T, useTLS bool) *totpServer {
 			http.Error(w, "authentication failure", http.StatusUnauthorized)
 		case f.Get("tfa-challenge") != "":
 			ts.logins = append(ts.logins, "challenge")
-			if f.Get("password") != "totp:"+totpCode {
+			if f.Get("password") != "totp:"+totpCode && f.Get("password") != totpRecoveryCode {
 				http.Error(w, "authentication failure", http.StatusUnauthorized)
 				return
 			}
@@ -143,6 +146,9 @@ func totpEnv(t *testing.T) {
 	// Runtime commands in these tests must resolve the local config fixture,
 	// never a developer's inherited server, header, profile, or context.
 	t.Setenv("PVE_CLI_SERVER", "")
+	t.Setenv("PVE_CLI_USER", "")
+	t.Setenv("PVE_CLI_PASSWORD", "")
+	t.Setenv("PVE_CLI_TOKEN_SECRET", "")
 	t.Setenv("PVE_CLI_HEADERS", "")
 	t.Setenv("PVE_CLI_PROFILE", "")
 	t.Setenv("PVE_CLI_CONTEXT", "")
@@ -329,6 +335,46 @@ func TestAuthLoginOTPFlagCachesTicket(t *testing.T) {
 	}
 }
 
+func TestAuthLoginRecoveryCandidateUnavailableDoesNotContactServer(t *testing.T) {
+	totpEnv(t)
+	noTTY(t)
+	ts := newTOTPServer(t)
+	keyring.MockInitWithError(errors.New("keyring lookup unavailable"))
+	t.Cleanup(keyring.MockInit)
+
+	_, err := runCLI(t, totpLogin(ts, "--otp", totpRecoveryCode,
+		"--fingerprint", "sha256:"+strings.Repeat("ab", 32))...)
+	if err == nil || !strings.Contains(err.Error(), "inspect keyring before sending a recovery code") {
+		t.Fatalf("recovery login error = %v, want fail-closed candidate lookup", err)
+	}
+	if got := ts.loginLog(); got != "" {
+		t.Errorf("ticket endpoint received %q before candidate keyring lookup succeeded", got)
+	}
+}
+
+func TestAuthLoginRecoveryCodeSucceedsAfterCandidatePreflight(t *testing.T) {
+	totpEnv(t)
+	noTTY(t)
+	t.Setenv("PC_TEST_RECOVERY", totpRecoveryCode)
+	ts := newTOTPServer(t)
+	if _, err := runCLI(t, totpLogin(ts, "--otp-ref", "env:PC_TEST_RECOVERY",
+		"--fingerprint", "sha256:"+strings.Repeat("ab", 32))...); err != nil {
+		t.Fatalf("auth login with a keyring-preflighted recovery code: %v", err)
+	}
+	if got := ts.loginLog(); got != "password,challenge" {
+		t.Errorf("recovery login requests = %q, want password,challenge", got)
+	}
+	f, err := config.Load(config.DefaultPath())
+	if err != nil {
+		t.Fatalf("load committed recovery login profile: %v", err)
+	}
+	profile := f.Profiles["tfa"]
+	if profile.Auth.Type != "ticket" {
+		t.Fatalf("recovery login auth type = %q, want ticket", profile.Auth.Type)
+	}
+	generatedLoginAccountFromRef(t, profile.Auth.SecretRef, "tfa", "1")
+}
+
 func TestTicketLoginAndRuntimeCarryCustomHeaders(t *testing.T) {
 	totpEnv(t)
 	noTTY(t)
@@ -459,11 +505,10 @@ func TestAuthLoginProviderOverrideVerifiesWithoutDifferentProviderHeaders(t *tes
 	serverCert := ts.TLS.Certificates[0].Certificate[0]
 	certHash := sha256.Sum256(serverCert)
 	fingerprint := "sha256:" + hex.EncodeToString(certHash[:])
-	originalHTTPClientFactory := newTicketVerificationHTTPClient
 	var dialMu sync.Mutex
 	var dialedAddresses []string
-	newTicketVerificationHTTPClient = func(tlsConfig transport.TLSConfig, timeout time.Duration, headers ...http.Header) (*http.Client, error) {
-		client, err := originalHTTPClientFactory(tlsConfig, timeout)
+	restoreHTTPClientFactory := provider.SetTicketVerificationHTTPClientFactoryForTest(func(tlsConfig transport.TLSConfig, timeout time.Duration, headers ...http.Header) (*http.Client, error) {
+		client, err := transport.NewHTTPClient(tlsConfig, timeout)
 		if err != nil {
 			return nil, err
 		}
@@ -487,8 +532,8 @@ func TestAuthLoginProviderOverrideVerifiesWithoutDifferentProviderHeaders(t *tes
 			client.Transport = routed
 		}
 		return client, nil
-	}
-	t.Cleanup(func() { newTicketVerificationHTTPClient = originalHTTPClientFactory })
+	})
+	t.Cleanup(restoreHTTPClientFactory)
 	path := config.DefaultPath()
 	if err := config.Save(path, &config.File{
 		CurrentContext: "tfa",
@@ -552,6 +597,66 @@ func TestAuthLoginProviderOverrideVerifiesWithoutDifferentProviderHeaders(t *tes
 	}
 	if got := f.Profiles["tfa"].Headers; len(got) != 0 {
 		t.Errorf("PBS headers were retained for the PVE endpoint: %#v", got)
+	}
+}
+
+func TestAuthLoginRedirectWarningDoesNotExposeLocationQuery(t *testing.T) {
+	totpEnv(t)
+	noTTY(t)
+	const sensitive = "fake-sensitive-header-value-8df2"
+	targetHits := atomic.Int32{}
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		targetHits.Add(1)
+		_, _ = w.Write([]byte(`{"data":{"ticket":"unexpected"}}`))
+	}))
+	t.Cleanup(target.Close)
+	location := target.URL + "/ticket?credential=" + sensitive
+	var sourceHits atomic.Int32
+	source := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sourceHits.Add(1)
+		http.Redirect(w, r, location, http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(source.Close)
+
+	certHash := sha256.Sum256(source.TLS.Certificates[0].Certificate[0])
+	fingerprint := "sha256:" + hex.EncodeToString(certHash[:])
+	restoreClientFactory := provider.SetTicketVerificationHTTPClientFactoryForTest(func(tlsConfig transport.TLSConfig, timeout time.Duration, headers ...http.Header) (*http.Client, error) {
+		client, err := transport.NewHTTPClient(tlsConfig, timeout, headers...)
+		if err != nil {
+			return nil, err
+		}
+		base, ok := client.Transport.(*http.Transport)
+		if !ok {
+			return nil, fmt.Errorf("ticket verification test transport has unexpected type %T", client.Transport)
+		}
+		routed := base.Clone()
+		routed.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+			if address != "same.example:443" {
+				return nil, fmt.Errorf("ticket verification dial target = %q, want same.example:443", address)
+			}
+			return (&net.Dialer{}).DialContext(ctx, network, source.Listener.Addr().String())
+		}
+		client.Transport = routed
+		return client, nil
+	})
+	t.Cleanup(restoreClientFactory)
+
+	args := []string{"auth", "login", "https://same.example", "--profile", "redirect",
+		"--user", totpUser, "--password-ref", "env:PC_TEST_TOTP_PW", "--otp", totpCode,
+		"--fingerprint", fingerprint}
+	var loginErr error
+	stderr := captureStderr(t, func() { _, loginErr = runCLI(t, args...) })
+	if loginErr != nil {
+		t.Fatalf("auth login with refused ticket redirect: %v (stderr %q)", loginErr, stderr)
+	}
+	if sourceHits.Load() != 1 || targetHits.Load() != 0 {
+		t.Errorf("redirect requests: source=%d target=%d; expected one source request and no follow", sourceHits.Load(), targetHits.Load())
+	}
+	if strings.Contains(stderr, sensitive) || strings.Contains(stderr, location) {
+		t.Errorf("redirect warning exposed location data: %q", stderr)
+	}
+	if !strings.Contains(stderr, "ticket endpoint redirected the credential request; redirects are refused") {
+		t.Errorf("stderr is missing the safe redirect warning: %q", stderr)
 	}
 }
 
@@ -1033,6 +1138,7 @@ func TestAuthLoginConcurrentHeaderEditMatchingOverrideDoesNotWarn(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
+	generatedLoginAccountFromRef(t, f.Profiles["tfa"].Auth.SecretRef, "tfa", "1")
 	if got := f.Profiles["tfa"].Headers["X-Login-Route"]; got != "route-b" {
 		t.Errorf("committed header route = %q, want route-b", got)
 	}

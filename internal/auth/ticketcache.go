@@ -1,9 +1,11 @@
 package auth
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
@@ -60,16 +62,30 @@ type KeyringTicketCache struct {
 }
 
 // NewKeyringTicketCache returns the cache entry for user@server on provider
-// ("" means pve) under service. When a route fingerprint is provided, it is
-// stored in a distinct namespace so it cannot collide with a server URL;
-// with no fingerprint the legacy key format is retained.
+// ("" means pve) under service. Header-routed tickets use a versioned digest
+// because keyring account names may be case-insensitive and the source fields
+// can contain delimiters. Headerless tickets retain their legacy key format.
 func NewKeyringTicketCache(service, provider, server, user string, route ...string) *KeyringTicketCache {
 	if provider == "" {
 		provider = "pve"
 	}
 	key := "ticket:" + provider + ":" + user + "@" + strings.TrimRight(server, "/")
 	if len(route) > 0 && route[0] != "" {
-		key = "ticket-headers:" + strconv.Itoa(len(route[0])) + ":" + route[0] + ":" + provider + ":" + user + "@" + strings.TrimRight(server, "/")
+		h := sha256.New()
+		writeField := func(value string) {
+			var size [8]byte
+			binary.BigEndian.PutUint64(size[:], uint64(len(value)))
+			_, _ = h.Write(size[:])
+			_, _ = h.Write([]byte(value))
+		}
+		writeField(provider)
+		writeField(user)
+		// Keep the URL exactly as configured apart from the historical trailing
+		// slash trim. In particular, endpoint path case can select a different
+		// gateway and must remain part of the digest input.
+		writeField(strings.TrimRight(server, "/"))
+		writeField(route[0])
+		key = "ticket-headers:v2:" + hex.EncodeToString(h.Sum(nil))
 	}
 	return &KeyringTicketCache{Service: service, Key: key}
 }

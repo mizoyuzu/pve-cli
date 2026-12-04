@@ -681,6 +681,7 @@ func TestConfigViewRedactsInlineSecret(t *testing.T) {
 
 func TestConfigHeaderCommandsPersistAndSelectProfile(t *testing.T) {
 	path := withTempConfig(t)
+	t.Setenv("PVE_CLI_OUTPUT", "")
 	t.Setenv("PVE_CLI_PROFILE", "")
 	t.Setenv("PVE_CLI_CONTEXT", "")
 	if err := config.Save(path, &config.File{
@@ -844,20 +845,33 @@ func TestConfigHeaderEditsSerializeWithLoginCommit(t *testing.T) {
 
 			headerResult := make(chan error, 1)
 			headerDone := make(chan struct{})
-			headerStarted := make(chan struct{})
+			lockAttempted := make(chan struct{}, 1)
+			previousObserver := loginCredentialProcessGateAttemptObserver
+			loginCredentialProcessGateAttemptObserver = func() {
+				select {
+				case lockAttempted <- struct{}{}:
+				default:
+				}
+			}
+			t.Cleanup(func() { loginCredentialProcessGateAttemptObserver = previousObserver })
 			go func() {
 				defer close(headerDone)
-				close(headerStarted)
 				_, err := runCLI(t, tc.args...)
 				headerResult <- err
 			}()
-			<-headerStarted
 			select {
+			case <-lockAttempted:
+				if len(loginCredentialProcessGate) != 1 {
+					releaseLogin()
+					t.Fatalf("header %s reached lock acquisition without the login transaction holding the process gate", tc.name)
+				}
 			case <-headerDone:
 				editErr := <-headerResult
 				releaseLogin()
-				t.Fatalf("header %s completed while login held the transaction lock: %v", tc.name, editErr)
-			case <-time.After(250 * time.Millisecond):
+				t.Fatalf("header %s finished before its lock attempt was observed: %v", tc.name, editErr)
+			case <-time.After(5 * time.Second):
+				releaseLogin()
+				t.Fatalf("header %s did not reach lock acquisition", tc.name)
 			}
 			releaseLogin()
 
@@ -1092,6 +1106,9 @@ func TestConfigHeaderListStructuredOutput(t *testing.T) {
 		case "json":
 			err = json.Unmarshal([]byte(raw), &got)
 		case "yaml":
+			if json.Valid([]byte(raw)) {
+				t.Fatalf("YAML output is valid JSON: %q", raw)
+			}
 			err = yaml.Unmarshal([]byte(raw), &got)
 		default:
 			t.Fatalf("unsupported test format %q", format)
@@ -1152,16 +1169,27 @@ func TestConfigHeaderListOutputFormatPrecedenceWithoutCredentials(t *testing.T) 
 	}
 
 	for _, tc := range []struct {
-		name       string
-		envFormat  string
-		flagFormat string
-		wantFormat string
+		name          string
+		profileFormat string
+		envFormat     string
+		flagFormat    string
+		wantFormat    string
 	}{
-		{name: "environment", envFormat: "json", wantFormat: "json"},
-		{name: "profile default", wantFormat: "yaml"},
-		{name: "explicit flag wins", envFormat: "yaml", flagFormat: "json", wantFormat: "json"},
+		{name: "environment overrides profile", profileFormat: "json", envFormat: "yaml", wantFormat: "yaml"},
+		{name: "profile default", profileFormat: "yaml", wantFormat: "yaml"},
+		{name: "explicit flag wins", profileFormat: "json", envFormat: "json", flagFormat: "yaml", wantFormat: "yaml"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			f, err := config.Load(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			profile := f.Profiles["home"]
+			profile.Defaults.Output = tc.profileFormat
+			f.Profiles["home"] = profile
+			if err := config.Save(path, f); err != nil {
+				t.Fatal(err)
+			}
 			t.Setenv("PVE_CLI_OUTPUT", tc.envFormat)
 			args := []string{"config", "header", "list"}
 			if tc.flagFormat != "" {
@@ -1180,6 +1208,9 @@ func TestConfigHeaderListOutputFormatPrecedenceWithoutCredentials(t *testing.T) 
 					t.Errorf("header JSON = %#v, want name-only array", got)
 				}
 			} else {
+				if json.Valid([]byte(out)) {
+					t.Fatalf("expected YAML, but output is valid JSON: %q", out)
+				}
 				var got []map[string]any
 				if err := yaml.Unmarshal([]byte(out), &got); err != nil {
 					t.Fatalf("expected YAML output, got %q: %v", out, err)
@@ -1215,6 +1246,37 @@ func TestConfigHeaderRemoveMalformedRawName(t *testing.T) {
 	}
 	if len(f.Profiles["home"].Headers) != 0 {
 		t.Errorf("malformed header was not removed: %#v", f.Profiles["home"].Headers)
+	}
+}
+
+func TestConfigHeaderRemoveNoOpPreservesConfigBytes(t *testing.T) {
+	path := withTempConfig(t)
+	t.Setenv("PVE_CLI_PROFILE", "")
+	t.Setenv("PVE_CLI_CONTEXT", "")
+	want := []byte(`# hand-maintained comment must survive an idempotent remove
+current_context: home
+unknown_top_level: retain-me
+contexts:
+  home:
+    profile: home
+profiles:
+  home:
+    provider: pve
+    server: https://home.example:8006
+    unknown_profile_field: retain-me-too
+`)
+	if err := os.WriteFile(path, want, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runCLI(t, "config", "header", "remove", "X-Absent"); err != nil {
+		t.Fatalf("idempotent header remove: %v", err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Errorf("no-op remove rewrote config bytes:\n--- got ---\n%s\n--- want ---\n%s", got, want)
 	}
 }
 
