@@ -143,16 +143,20 @@ func TestResolveHeadersRejectReservedAndMalformedInput(t *testing.T) {
 			}
 		}
 	})
-	t.Run("websocket and replay headers reserved", func(t *testing.T) {
+	t.Run("transport-owned headers reserved", func(t *testing.T) {
 		for _, name := range []string{
 			"Upgrade", "Sec-WebSocket-Key", "sec-websocket-version", "Sec-WebSocket-Protocol",
 			"Sec-WebSocket-Extensions", "sEc-WeBsOcKeT-Custom", "Idempotency-Key", "X-Idempotency-Key",
+			"Trailer", "Accept-Encoding",
 		} {
 			if _, _, err := ValidateHeader(name, "value", "test"); err == nil {
 				t.Errorf("ValidateHeader(%q) succeeded; want reserved-header error", name)
 			}
 		}
 		if _, _, err := ValidateHeader("X-Proxy-Upgrade", "value", "test"); err != nil {
+			t.Errorf("ordinary proxy header rejected: %v", err)
+		}
+		if _, _, err := ValidateHeader("X-Proxy-Accept-Encoding", "gzip", "test"); err != nil {
 			t.Errorf("ordinary proxy header rejected: %v", err)
 		}
 	})

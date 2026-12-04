@@ -15,7 +15,8 @@ import (
 var reservedHeaders = map[string]struct{}{
 	"authorization": {}, "proxy-authorization": {}, "cookie": {}, "set-cookie": {},
 	"csrfpreventiontoken": {}, "content-length": {}, "transfer-encoding": {},
-	"connection": {}, "host": {}, "content-type": {}, "upgrade": {},
+	"connection": {}, "host": {}, "content-type": {}, "upgrade": {}, "trailer": {},
+	"accept-encoding": {},
 	"idempotency-key": {}, "x-idempotency-key": {},
 }
 

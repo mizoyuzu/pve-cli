@@ -62,7 +62,7 @@ func GetValue(path, dotted string) (string, error) {
 // saved headers were cleared because a profile's effective endpoint changed.
 func SetValue(path, dotted, value string) (clearedHeaders bool, err error) {
 	keys := strings.Split(dotted, ".")
-	if isProfileHeadersPath(keys) {
+	if isProfileHeadersPath(keys) || isProfileHeadersServerPath(keys) {
 		return false, fmt.Errorf("custom headers must be managed with pc config header set, not config set")
 	}
 	m, err := loadMap(path)
@@ -95,6 +95,10 @@ func SetValue(path, dotted, value string) (clearedHeaders bool, err error) {
 
 func isProfileHeadersPath(keys []string) bool {
 	return len(keys) >= 3 && keys[0] == "profiles" && keys[1] != "" && keys[2] == "headers"
+}
+
+func isProfileHeadersServerPath(keys []string) bool {
+	return len(keys) >= 3 && keys[0] == "profiles" && keys[1] != "" && keys[2] == "headers_server"
 }
 
 func isProfileEndpointPath(keys []string) bool {

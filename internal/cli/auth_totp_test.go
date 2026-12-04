@@ -458,96 +458,115 @@ func TestAuthLoginPreservesOrBindsSavedHeaderEndpoint(t *testing.T) {
 }
 
 func TestAuthLoginReloadsHeadersBeforeSaving(t *testing.T) {
-	totpEnv(t)
-	noTTY(t)
-	t.Setenv("PVE_CLI_HEADERS", "")
-	entered, release := make(chan struct{}), make(chan struct{})
-	var mu sync.Mutex
-	requests := 0
-	var gotHeader string
-	mux := http.NewServeMux()
-	mux.HandleFunc("/api2/json/access/ticket", func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		requests++
-		request := requests
-		gotHeader = r.Header.Get("X-Login-Route")
-		mu.Unlock()
-		if request == 1 {
-			close(entered)
-			<-release
-			_, _ = w.Write([]byte(`{"data":{"username":"ops@pve","ticket":"PVE:!tfa!challenge:6560A2B1::s","NeedTFA":1}}`))
-			return
-		}
-		_, _ = w.Write([]byte(`{"data":{"username":"ops@pve","ticket":"PVE:ops@pve:6560A2B1::full","CSRFPreventionToken":"c"}}`))
-	})
-	ts := httptest.NewServer(mux)
-	var releaseOnce sync.Once
-	releaseHandler := func() { releaseOnce.Do(func() { close(release) }) }
-	t.Cleanup(func() {
-		releaseHandler()
-		ts.Close()
-	})
-	path := config.DefaultPath()
-	if err := config.Save(path, &config.File{
-		CurrentContext: "tfa",
-		Contexts:       map[string]config.Context{"tfa": {Profile: "tfa"}},
-		Profiles: map[string]config.Profile{
-			"tfa": {
-				Provider: "pve", Server: ts.URL,
-				Auth:    config.AuthConfig{Type: "ticket", User: totpUser},
-				Headers: config.Headers{"X-Login-Route": "remove-me"},
-			},
-		},
-	}); err != nil {
-		t.Fatal(err)
-	}
+	for _, tc := range []struct {
+		name          string
+		removeHeader  bool
+		wantRouteWarn bool
+	}{
+		{name: "changed route warns", removeHeader: true, wantRouteWarn: true},
+		{name: "unchanged route is quiet"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			totpEnv(t)
+			noTTY(t)
+			t.Setenv("PVE_CLI_HEADERS", "")
+			entered, release := make(chan struct{}), make(chan struct{})
+			var mu sync.Mutex
+			requests := 0
+			var gotHeader string
+			mux := http.NewServeMux()
+			mux.HandleFunc("/api2/json/access/ticket", func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				requests++
+				request := requests
+				gotHeader = r.Header.Get("X-Login-Route")
+				mu.Unlock()
+				if request == 1 {
+					close(entered)
+					<-release
+					_, _ = w.Write([]byte(`{"data":{"username":"ops@pve","ticket":"PVE:!tfa!challenge:6560A2B1::s","NeedTFA":1}}`))
+					return
+				}
+				_, _ = w.Write([]byte(`{"data":{"username":"ops@pve","ticket":"PVE:ops@pve:6560A2B1::full","CSRFPreventionToken":"c"}}`))
+			})
+			ts := httptest.NewServer(mux)
+			var releaseOnce sync.Once
+			releaseHandler := func() { releaseOnce.Do(func() { close(release) }) }
+			t.Cleanup(func() {
+				releaseHandler()
+				ts.Close()
+			})
+			path := config.DefaultPath()
+			if err := config.Save(path, &config.File{
+				CurrentContext: "tfa",
+				Contexts:       map[string]config.Context{"tfa": {Profile: "tfa"}},
+				Profiles: map[string]config.Profile{
+					"tfa": {
+						Provider: "pve", Server: ts.URL,
+						Auth:    config.AuthConfig{Type: "ticket", User: totpUser},
+						Headers: config.Headers{"X-Login-Route": "remove-me"},
+					},
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
 
-	type loginResult struct {
-		err    error
-		stderr string
-	}
-	done := make(chan loginResult, 1)
-	go func() {
-		var loginErr error
-		stderr := captureStderr(t, func() {
-			_, loginErr = runCLI(t, "auth", "login", ts.URL, "--user", totpUser,
-				"--password-ref", "env:PC_TEST_TOTP_PW", "--profile", "tfa", "--otp", totpCode,
-				"--fingerprint", "sha256:"+strings.Repeat("ab", 32))
+			type loginResult struct {
+				err    error
+				stderr string
+			}
+			done := make(chan loginResult, 1)
+			go func() {
+				var loginErr error
+				stderr := captureStderr(t, func() {
+					_, loginErr = runCLI(t, "auth", "login", ts.URL, "--user", totpUser,
+						"--password-ref", "env:PC_TEST_TOTP_PW", "--profile", "tfa", "--otp", totpCode,
+						"--fingerprint", "sha256:"+strings.Repeat("ab", 32))
+				})
+				done <- loginResult{err: loginErr, stderr: stderr}
+			}()
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("ticket verification did not reach the server")
+			}
+			if tc.removeHeader {
+				f, err := config.Load(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				profile := f.Profiles["tfa"]
+				delete(profile.Headers, "X-Login-Route")
+				f.Profiles["tfa"] = profile
+				if err := config.Save(path, f); err != nil {
+					t.Fatal(err)
+				}
+			}
+			releaseHandler()
+			result := <-done
+			if result.err != nil {
+				t.Fatalf("auth login: %v (stderr %q)", result.err, result.stderr)
+			}
+			mu.Lock()
+			verifiedHeader := gotHeader
+			mu.Unlock()
+			if verifiedHeader != "remove-me" {
+				t.Errorf("verification request header = %q, want snapshot value remove-me", verifiedHeader)
+			}
+			f, err := config.Load(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.removeHeader {
+				if _, exists := f.Profiles["tfa"].Headers["X-Login-Route"]; exists {
+					t.Errorf("auth login restored a header removed during verification: %#v", f.Profiles["tfa"].Headers)
+				}
+			}
+			hasRouteWarning := strings.Contains(result.stderr, "saved header route changed during login")
+			if hasRouteWarning != tc.wantRouteWarn {
+				t.Errorf("route warning presence = %t, want %t; stderr=%q", hasRouteWarning, tc.wantRouteWarn, result.stderr)
+			}
 		})
-		done <- loginResult{err: loginErr, stderr: stderr}
-	}()
-	select {
-	case <-entered:
-	case <-time.After(5 * time.Second):
-		t.Fatal("ticket verification did not reach the server")
-	}
-	f, err := config.Load(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	profile := f.Profiles["tfa"]
-	delete(profile.Headers, "X-Login-Route")
-	f.Profiles["tfa"] = profile
-	if err := config.Save(path, f); err != nil {
-		t.Fatal(err)
-	}
-	releaseHandler()
-	result := <-done
-	if result.err != nil {
-		t.Fatalf("auth login: %v (stderr %q)", result.err, result.stderr)
-	}
-	mu.Lock()
-	verifiedHeader := gotHeader
-	mu.Unlock()
-	if verifiedHeader != "remove-me" {
-		t.Errorf("verification request header = %q, want snapshot value remove-me", verifiedHeader)
-	}
-	f, err = config.Load(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, exists := f.Profiles["tfa"].Headers["X-Login-Route"]; exists {
-		t.Errorf("auth login restored a header removed during verification: %#v", f.Profiles["tfa"].Headers)
 	}
 }
 

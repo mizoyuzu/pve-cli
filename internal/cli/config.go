@@ -103,6 +103,7 @@ func newConfigViewCmd() *cobra.Command {
 func newConfigHeaderCmd(a *app) *cobra.Command {
 	cmd := &cobra.Command{Use: "header", Short: "Manage custom HTTP headers on the selected profile"}
 	var showValues bool
+	var rebindHeaders bool
 	listCmd := &cobra.Command{
 		Use:   "list",
 		Short: "List header names on the selected profile",
@@ -142,32 +143,41 @@ func newConfigHeaderCmd(a *app) *cobra.Command {
 		},
 	}
 	listCmd.Flags().BoolVar(&showValues, "show-values", false, "include persisted header values in the output")
+	setCmd := &cobra.Command{
+		Use:   "set <Name: value>",
+		Short: "Set a custom header on the selected profile",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(_ *cobra.Command, args []string) error {
+			f, profileName, profile, err := selectedHeaderProfile(a)
+			if err != nil {
+				return err
+			}
+			if len(profile.Headers) > 0 && !config.HeadersMatch(profile, profile.Provider, profile.Server) && !rebindHeaders {
+				return fmt.Errorf("profile %q headers are bound to a different endpoint; remove them with pc config header remove or pass --rebind to replace them", profileName)
+			}
+			name, value, err := config.ParseHeaderLine(args[0], "pc config header set")
+			if err != nil {
+				return err
+			}
+			retainedHeaders := profile.Headers
+			if rebindHeaders {
+				retainedHeaders = nil
+			}
+			headers, err := config.NormalizeHeaders(retainedHeaders, fmt.Sprintf("profile %q headers", profileName))
+			if err != nil {
+				return err
+			}
+			headers[name] = value
+			profile.Headers = headers
+			profile.HeadersServer = normalizedHeaderEndpoint(profile.Provider, profile.Server)
+			f.Profiles[profileName] = profile
+			return config.Save(config.DefaultPath(), f)
+		},
+	}
+	setCmd.Flags().BoolVar(&rebindHeaders, "rebind", false, "replace retained headers and bind the new header to this endpoint")
 	cmd.AddCommand(
 		listCmd,
-		&cobra.Command{
-			Use:   "set <Name: value>",
-			Short: "Set a custom header on the selected profile",
-			Args:  cobra.ExactArgs(1),
-			RunE: func(_ *cobra.Command, args []string) error {
-				f, profileName, profile, err := selectedHeaderProfile(a)
-				if err != nil {
-					return err
-				}
-				name, value, err := config.ParseHeaderLine(args[0], "pc config header set")
-				if err != nil {
-					return err
-				}
-				headers, err := config.NormalizeHeaders(profile.Headers, fmt.Sprintf("profile %q headers", profileName))
-				if err != nil {
-					return err
-				}
-				headers[name] = value
-				profile.Headers = headers
-				profile.HeadersServer = normalizedHeaderEndpoint(profile.Provider, profile.Server)
-				f.Profiles[profileName] = profile
-				return config.Save(config.DefaultPath(), f)
-			},
-		},
+		setCmd,
 		&cobra.Command{
 			Use:   "remove <name>",
 			Short: "Remove a custom header (idempotent if absent)",
@@ -535,6 +545,8 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 			}
 
 			warnedHeadersMismatch := false
+			ticketVerificationHappened := false
+			var ticketVerificationHeadersFingerprint string
 			if auth.Type == "ticket" {
 				existing := f.Profiles[profile]
 				profileHeaders := existing.Headers
@@ -547,9 +559,12 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 				if err != nil {
 					return err
 				}
-				if err := verifyTicketLogin(cmd.Context(), provider, server, user, cred, otp, otpRef, fingerprint, insecure, headers); err != nil {
+				ticketVerificationHeadersFingerprint = config.HeadersFingerprint(profileHeaders)
+				verified, err := verifyTicketLogin(cmd.Context(), provider, server, user, cred, otp, otpRef, fingerprint, insecure, headers)
+				if err != nil {
 					return err
 				}
+				ticketVerificationHappened = verified
 			}
 
 			// Login may spend time probing TLS or verifying a ticket. Re-read just
@@ -582,12 +597,14 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 					preservedHeadersServer = normalizedHeaderEndpoint(provider, server)
 				}
 			}
+			if ticketVerificationHappened && config.HeadersFingerprint(preservedHeaders) != ticketVerificationHeadersFingerprint {
+				fmt.Fprintf(stderrWriter(), "[pc] warning: the saved header route changed during login; ticket verification applied to the previous route; re-run `pc auth login` to verify the current route\n")
+			}
 
 			stagedKeyringAccount, err := newLoginKeyringAccount(profile)
 			if err != nil {
 				return fmt.Errorf("generate unique keyring account: %w", err)
 			}
-			previousSecretRef := existing.Auth.SecretRef
 			credentialStoredInKeyring := false
 			if keyringSetErr := keyring.Set(keyringService, stagedKeyringAccount, cred); keyringSetErr != nil {
 				fmt.Fprintf(os.Stderr, "[pc] keyring unavailable (%v); storing credential in config file\n", keyringSetErr)
@@ -619,11 +636,6 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 					}
 				}
 				return err
-			}
-			if previousAccount, ok := previousProfileKeyringAccount(previousSecretRef, profile); ok && previousAccount != stagedKeyringAccount && !otherProfileReferencesSecretRef(f, profile, previousSecretRef) {
-				if cleanupErr := keyring.Delete(keyringService, previousAccount); cleanupErr != nil && !errors.Is(cleanupErr, keyring.ErrNotFound) {
-					fmt.Fprintf(stderrWriter(), "[pc] warning: could not remove previous keyring credential: %v\n", cleanupErr)
-				}
 			}
 			fmt.Fprintf(os.Stdout, "saved profile %q and set it as the current context (%s)\n", profile, path)
 			// One-time onboarding nudge: the command tree is deep, so shell
@@ -682,34 +694,13 @@ func newLoginKeyringAccount(profile string) (string, error) {
 	return fmt.Sprintf("%s:%d-%s", profile, time.Now().UnixNano(), hex.EncodeToString(random[:])), nil
 }
 
-func previousProfileKeyringAccount(secretRef, profile string) (string, bool) {
-	prefix := "keyring://" + keyringService + "/"
-	if !strings.HasPrefix(secretRef, prefix) {
-		return "", false
-	}
-	account := strings.TrimPrefix(secretRef, prefix)
-	if account == "" || (account != profile && !strings.HasPrefix(account, profile+":")) {
-		return "", false
-	}
-	return account, true
-}
-
-func otherProfileReferencesSecretRef(f *config.File, profile, secretRef string) bool {
-	for name, other := range f.Profiles {
-		if name != profile && other.Auth.SecretRef == secretRef {
-			return true
-		}
-	}
-	return false
-}
-
 // verifyTicketLogin performs a ticket login at `auth login` time when a
 // two-factor code was supplied (--otp, --otp-ref, PVE_CLI_OTP) or stdin is a
 // terminal, so bad credentials or a rejected code fail the login (nothing is
 // saved) and a two-factor ticket is cached for later commands. A server that
 // can't be reached only warns, like the certificate probe. Non-interactive
 // logins without a code stay offline, as before.
-func verifyTicketLogin(ctx context.Context, provider, server, user, password, otp, otpRef, fingerprint string, insecure bool, headers config.Headers) error {
+func verifyTicketLogin(ctx context.Context, provider, server, user, password, otp, otpRef, fingerprint string, insecure bool, headers config.Headers) (bool, error) {
 	// A TOTP code expires in seconds, so argv is acceptable for it; a typed
 	// response such as recovery:<key> stays valid until used, so warn (§7:
 	// security warnings go to stderr and are not TTY-gated).
@@ -719,10 +710,10 @@ func verifyTicketLogin(ctx context.Context, provider, server, user, password, ot
 	if otpRef != "" {
 		v, err := config.ResolveSecretRef(otpRef)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if v == "" {
-			return fmt.Errorf("--otp-ref %s resolved to an empty code", otpRef)
+			return false, fmt.Errorf("--otp-ref %s resolved to an empty code", otpRef)
 		}
 		otp = v
 	}
@@ -731,25 +722,25 @@ func verifyTicketLogin(ctx context.Context, provider, server, user, password, ot
 	}
 	prompt := otpPrompter(user)
 	if otp == "" && prompt == nil {
-		return nil
+		return false, nil
 	}
 	hc, err := transport.NewHTTPClient(transport.TLSConfig{Fingerprint: fingerprint, Insecure: insecure}, 0, config.HeaderFromMap(headers))
 	if err != nil {
-		return err
+		return false, err
 	}
 	tp, err := auth.NewProviderTicket(provider, keyringService, server, user, password, hc, config.HeadersFingerprint(headers))
 	if err != nil {
-		return err
+		return false, err
 	}
 	tp.OTP, tp.PromptOTP = otp, prompt
 	cache := tp.Cache
 	if err := tp.Refresh(ctx); err != nil {
 		var ae *protocol.APIError
 		if errors.As(err, &ae) {
-			return err
+			return false, err
 		}
 		fmt.Fprintf(os.Stderr, "[pc] could not verify the login against %s (%v); saving the profile anyway\n", server, err)
-		return nil
+		return false, nil
 	}
 	if tp.TFA() {
 		if c, ok := cache.Load(); ok && c.User == user {
@@ -758,7 +749,7 @@ func verifyTicketLogin(ctx context.Context, provider, server, user, password, ot
 			fmt.Fprintln(os.Stderr, "[pc] two-factor login OK, but no keyring is available to cache the ticket; each command will need PVE_CLI_OTP or a terminal prompt")
 		}
 	}
-	return nil
+	return true, nil
 }
 
 // loginSecret resolves the login credential via the shared resolveSecretInput

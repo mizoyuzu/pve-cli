@@ -176,12 +176,12 @@ func TestAuthLoginWritesProfileAndKeyring(t *testing.T) {
 	}
 }
 
-func TestAuthLoginOnlyDeletesUnsharedPreviousKeyringEntry(t *testing.T) {
+func TestAuthLoginKeepsPreviousKeyringEntry(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		shared bool
 	}{
-		{name: "unshared legacy entry is removed"},
+		{name: "unshared legacy entry is retained"},
 		{name: "entry referenced by another profile is kept", shared: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -214,12 +214,8 @@ func TestAuthLoginOnlyDeletesUnsharedPreviousKeyringEntry(t *testing.T) {
 			}
 
 			got, err := keyring.Get("pve-cli", "lab")
-			if tc.shared {
-				if err != nil || got != "old-secret" {
-					t.Errorf("shared legacy credential = %q, %v; want old-secret", got, err)
-				}
-			} else if err == nil {
-				t.Errorf("unshared legacy credential remains as %q", got)
+			if err != nil || got != "old-secret" {
+				t.Errorf("previous credential (shared=%t) = %q, %v; want old-secret retained", tc.shared, got, err)
 			}
 		})
 	}
@@ -338,6 +334,105 @@ func TestConfigHeaderCommandsPersistAndSelectProfile(t *testing.T) {
 	}
 	if got := f.Profiles["corp-profile"].HeadersServer; got != "" {
 		t.Errorf("headers_server after removing last header = %q, want empty", got)
+	}
+}
+
+func TestConfigHeaderSetRejectsMismatchedBinding(t *testing.T) {
+	path := withTempConfig(t)
+	t.Setenv("PVE_CLI_PROFILE", "")
+	t.Setenv("PVE_CLI_CONTEXT", "")
+	const oldRoute = "https://gateway.example:8006"
+	if err := config.Save(path, &config.File{
+		CurrentContext: "home",
+		Contexts:       map[string]config.Context{"home": {Profile: "home"}},
+		Profiles: map[string]config.Profile{
+			"home": {
+				Provider: "pve", Server: "https://home.example:8006",
+				Headers: config.Headers{"X-Existing-Route": "gateway"}, HeadersServer: oldRoute,
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := runCLI(t, "config", "header", "set", "X-New: value"); err == nil ||
+		!strings.Contains(err.Error(), "bound to a different endpoint") ||
+		!strings.Contains(err.Error(), "pc config header remove") || !strings.Contains(err.Error(), "--rebind") {
+		t.Fatalf("mismatched header binding error = %v, want remove/--rebind guidance", err)
+	}
+	f, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile := f.Profiles["home"]
+	if len(profile.Headers) != 1 || profile.Headers["X-Existing-Route"] != "gateway" || profile.HeadersServer != oldRoute {
+		t.Errorf("rejected set modified the retained headers/binding: %+v", profile)
+	}
+}
+
+func TestConfigHeaderSetRebindReplacesRetainedHeaders(t *testing.T) {
+	path := withTempConfig(t)
+	t.Setenv("PVE_CLI_PROFILE", "")
+	t.Setenv("PVE_CLI_CONTEXT", "")
+	if err := config.Save(path, &config.File{
+		CurrentContext: "home",
+		Contexts:       map[string]config.Context{"home": {Profile: "home"}},
+		Profiles: map[string]config.Profile{
+			"home": {
+				Provider: "pve", Server: "https://home.example",
+				Headers: config.Headers{"X-Old-Gateway-Credential": "secret"}, HeadersServer: "https://gateway.example:8006",
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := runCLI(t, "config", "header", "set", "--rebind", "X-New-Route: local"); err != nil {
+		t.Fatalf("set --rebind: %v", err)
+	}
+	f, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile := f.Profiles["home"]
+	if len(profile.Headers) != 1 || profile.Headers["X-New-Route"] != "local" {
+		t.Errorf("--rebind headers = %#v, want only the newly set header", profile.Headers)
+	}
+	if profile.HeadersServer != "https://home.example:443" {
+		t.Errorf("--rebind binding = %q, want normalized current endpoint", profile.HeadersServer)
+	}
+}
+
+func TestConfigHeaderSetAddsToMatchingBinding(t *testing.T) {
+	path := withTempConfig(t)
+	t.Setenv("PVE_CLI_PROFILE", "")
+	t.Setenv("PVE_CLI_CONTEXT", "")
+	if err := config.Save(path, &config.File{
+		CurrentContext: "home",
+		Contexts:       map[string]config.Context{"home": {Profile: "home"}},
+		Profiles: map[string]config.Profile{
+			"home": {
+				Provider: "pve", Server: "https://home.example:443",
+				Headers: config.Headers{"X-Existing-Route": "gateway"}, HeadersServer: "https://HOME.example/",
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := runCLI(t, "config", "header", "set", "X-New-Route: local"); err != nil {
+		t.Fatalf("set with matching binding: %v", err)
+	}
+	f, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile := f.Profiles["home"]
+	if len(profile.Headers) != 2 || profile.Headers["X-Existing-Route"] != "gateway" || profile.Headers["X-New-Route"] != "local" {
+		t.Errorf("matching-binding add headers = %#v, want existing and new headers", profile.Headers)
+	}
+	if profile.HeadersServer != "https://home.example:443" {
+		t.Errorf("matching-binding add binding = %q, want normalized current endpoint", profile.HeadersServer)
 	}
 }
 

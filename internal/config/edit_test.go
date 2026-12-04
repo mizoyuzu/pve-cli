@@ -191,6 +191,8 @@ func TestSetValueRejectsDirectProfileHeaderWrites(t *testing.T) {
 		"profiles.home.headers",
 		"profiles.home.headers.X-Request-Source",
 		"profiles.home.headers.Authorization",
+		"profiles.home.headers_server",
+		"profiles.home.headers_server.host",
 	} {
 		t.Run(dotted, func(t *testing.T) {
 			if _, err := SetValue(path, dotted, "overwritten"); err == nil || !strings.Contains(err.Error(), "pc config header set") {

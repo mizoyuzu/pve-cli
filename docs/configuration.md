@@ -63,9 +63,10 @@ profiles:
 
 `pc config set` accepts dotted keys and coerces scalar types
 (`pc config set profiles.homelab.rate_limit.qps 10`).
-`pc config set` rejects direct `profiles.<name>.headers.*` writes in favor of
-`pc config header set`; persisted two-factor ticket-cache entries are scoped to
-the effective custom-header route when headers are set.
+`pc config set` rejects direct `profiles.<name>.headers.*` and
+`profiles.<name>.headers_server` writes in favor of `pc config header set`;
+persisted two-factor ticket-cache entries are scoped to the effective
+custom-header route when headers are set.
 
 ## Custom HTTP headers
 
@@ -96,8 +97,11 @@ control bytes below `0x20` except HTAB (`0x09`), or DEL (`0x7f`); printable
 bytes and obs-text are allowed. The client reserves `Authorization`,
 `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `CSRFPreventionToken`,
 `Content-Length`, `Transfer-Encoding`, `Connection`, `Host`, `Content-Type`,
-`Upgrade`, all `Sec-WebSocket-*` names, `Idempotency-Key`, and
-`X-Idempotency-Key`.
+`Upgrade`, `Trailer`, `Accept-Encoding`, all `Sec-WebSocket-*` names,
+`Idempotency-Key`, and `X-Idempotency-Key`. `Trailer` is ignored by the transport;
+setting `Accept-Encoding` disables Go's automatic response decompression. These
+reserved names do not block ordinary proxy-specific headers such as
+`X-Proxy-Project`.
 
 Persisted profile headers are bound to the endpoint stored independently in
 `headers_server` (normalized when possible), not merely to the profile's current
@@ -119,6 +123,7 @@ Manage the selected profile's persisted headers with:
 pc config header list                 # names only; values are hidden by default
 pc config header list --show-values   # explicitly include persisted values
 pc config header set 'X-Proxy-Project: operations'
+pc config header set --rebind 'X-Proxy-Project: operations' # replace headers bound elsewhere
 pc --context corp config header remove X-Proxy-Project
 ```
 
@@ -126,7 +131,10 @@ The commands honor `--profile`/`--context`, `PVE_CLI_PROFILE`/
 `PVE_CLI_CONTEXT`, and `current_context`. `remove` succeeds when the name is
 already absent. `list` prints canonicalized names in sorted order without
 values, and tolerates malformed/reserved legacy names. Pass `--show-values` to
-explicitly print `Name: value` lines.
+explicitly print `Name: value` lines. If retained headers are bound to a
+different endpoint, `set` refuses to add to them; remove the old headers with
+`pc config header remove` or pass `--rebind` to discard them and bind only the
+new header to the profile's current normalized endpoint.
 
 > **Security:** values saved with `pc config header set` are stored in the
 > config file in plaintext. The app-managed config file is written with mode
@@ -137,8 +145,8 @@ explicitly print `Name: value` lines.
 Each `pc auth login` stores a keyring credential under a unique per-login
 account and points the saved profile at that staged entry. This avoids
 overwriting a credential that another profile or concurrent login still uses.
-After the profile is saved, an unshared prior keyring entry belonging to that
-profile may be removed; failed config saves remove only the newly staged entry.
+Prior keyring entries are left in place; failed config saves remove only the
+newly staged entry.
 
 ### API token (recommended)
 
@@ -180,6 +188,9 @@ When a code is given (or stdin is a terminal), `auth login` performs the login
 against the server: a wrong password or a rejected code fails with exit code 2
 and saves nothing. A server that can't be reached only warns. Without a code
 and without a terminal, login stays offline, as for non-TFA users.
+If profile headers change while ticket verification is in progress, login keeps
+the reloaded headers but warns that verification applied to the previous route;
+re-run `pc auth login` to verify the current route.
 
 The password alone can't produce a ticket for a TFA user, so the TFA-confirmed
 ticket is cached in the OS keyring (entry `ticket:<provider>:<user>@<server>` under the
