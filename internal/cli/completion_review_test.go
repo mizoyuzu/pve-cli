@@ -262,6 +262,8 @@ func TestCompletionCacheIsPartitionedByHeaderRoute(t *testing.T) {
 	t.Setenv("PVE_CLI_CONTEXT", "")
 	t.Setenv("PVE_CLI_SERVER", "")
 	t.Setenv("PVE_CLI_HEADERS", "")
+	t.Setenv("PVE_CLI_INSECURE", "")
+	t.Setenv("PVE_CLI_TLS_FINGERPRINT", "")
 	t.Setenv("PVE_CLI_TOKEN_ID", "")
 	t.Setenv("PC_TEST_COMPLETION_TOKEN", "route-cache-token")
 	t.Setenv("PVE_CLI_CONFIG", filepath.Join(t.TempDir(), "config.yaml"))

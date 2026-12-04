@@ -328,6 +328,11 @@ func NewRootCmd() *cobra.Command {
 			switch topLevel(c).Name() {
 			case cobra.ShellCompRequestCmd, cobra.ShellCompNoDescRequestCmd:
 			default:
+				for i, line := range a.headers {
+					if warnSensitiveHeaderArgvLine(line, fmt.Sprintf("--header flag %d", i+1)) {
+						break
+					}
+				}
 				if err := providerGate(c, a.gateProvider()); err != nil {
 					return err
 				}

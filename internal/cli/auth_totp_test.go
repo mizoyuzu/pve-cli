@@ -909,13 +909,17 @@ func TestAuthLoginPreservesOrBindsSavedHeaderEndpoint(t *testing.T) {
 func TestAuthLoginReloadsHeadersBeforeSaving(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
+		headers         config.Headers
 		removeHeader    bool
 		rebindSkipped   bool
+		invalidHeader   bool
 		wantRouteWarn   bool
 		wantCommitError string
 	}{
 		{name: "changed unverified route aborts", removeHeader: true, wantCommitError: "saved header route changed during login"},
 		{name: "unchanged route is quiet"},
+		{name: "case-duplicate committed headers use normalized route", headers: config.Headers{"X-Login-Route": "discarded", "x-login-route": "remove-me"}},
+		{name: "invalid concurrently committed headers abort before save", invalidHeader: true, wantCommitError: `profile "tfa" headers: invalid header name`},
 		{name: "rebound skipped route aborts safely", rebindSkipped: true, wantCommitError: "saved header route changed during login"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -953,6 +957,10 @@ func TestAuthLoginReloadsHeadersBeforeSaving(t *testing.T) {
 			if tc.rebindSkipped {
 				headersServer = "https://other-gateway.example:8006"
 			}
+			headers := tc.headers
+			if headers == nil {
+				headers = config.Headers{"X-Login-Route": "remove-me"}
+			}
 			if err := config.Save(path, &config.File{
 				CurrentContext: "tfa",
 				Contexts:       map[string]config.Context{"tfa": {Profile: "tfa"}},
@@ -960,7 +968,7 @@ func TestAuthLoginReloadsHeadersBeforeSaving(t *testing.T) {
 					"tfa": {
 						Provider: "pve", Server: ts.URL,
 						Auth:          config.AuthConfig{Type: "ticket", User: totpUser},
-						Headers:       config.Headers{"X-Login-Route": "remove-me"},
+						Headers:       headers,
 						HeadersServer: headersServer,
 					},
 				},
@@ -979,7 +987,8 @@ func TestAuthLoginReloadsHeadersBeforeSaving(t *testing.T) {
 				}
 				t.Fatal("ticket verification did not reach the server")
 			}
-			if tc.removeHeader || tc.rebindSkipped {
+			var authSnapshot config.AuthConfig
+			if tc.removeHeader || tc.rebindSkipped || tc.invalidHeader {
 				f, err := config.Load(path)
 				if err != nil {
 					t.Fatal(err)
@@ -991,10 +1000,14 @@ func TestAuthLoginReloadsHeadersBeforeSaving(t *testing.T) {
 				if tc.rebindSkipped {
 					profile.HeadersServer = normalizedHeaderEndpoint("pve", ts.URL)
 				}
+				if tc.invalidHeader {
+					profile.Headers = config.Headers{"Bad Header": "not-sent"}
+				}
 				f.Profiles["tfa"] = profile
 				if err := config.Save(path, f); err != nil {
 					t.Fatal(err)
 				}
+				authSnapshot = profile.Auth
 			}
 			releaseHandler()
 			if err := child.wait(5 * time.Second); err != nil {
@@ -1022,6 +1035,15 @@ func TestAuthLoginReloadsHeadersBeforeSaving(t *testing.T) {
 			f, err := config.Load(path)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if tc.wantCommitError != "" {
+				gotAuth := f.Profiles["tfa"].Auth
+				if gotAuth != authSnapshot {
+					t.Errorf("route-change error modified saved auth: got %+v, want snapshot %+v", gotAuth, authSnapshot)
+				}
+				if strings.HasPrefix(gotAuth.SecretRef, "keyring://"+keyringCredentialService+"/") {
+					t.Errorf("route-change error committed a generated credential reference: %q", gotAuth.SecretRef)
+				}
 			}
 			if tc.removeHeader {
 				if _, exists := f.Profiles["tfa"].Headers["X-Login-Route"]; exists {

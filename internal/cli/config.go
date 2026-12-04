@@ -184,16 +184,17 @@ func newConfigHeaderCmd(a *app) *cobra.Command {
 				if err != nil {
 					return err
 				}
+				warnSensitiveHeaderArgvLine(args[0], "pc config header set")
+				name, value, err := config.ParseHeaderLine(args[0], "pc config header set")
+				if err != nil {
+					return err
+				}
 				normalizedEndpoint, ok := config.NormalizeEndpoint(profile.Provider, profile.Server)
 				if !ok {
 					return fmt.Errorf("profile %q server endpoint cannot be normalized for custom-header binding; use an ASCII hostname (IDNA/Punycode form for internationalized names)", profileName)
 				}
 				if len(profile.Headers) > 0 && !config.HeadersMatch(profile, profile.Provider, profile.Server) && !rebindHeaders {
 					return fmt.Errorf("profile %q headers are bound to a different endpoint; remove them with pc config header remove or pass --rebind to replace them", profileName)
-				}
-				name, value, err := config.ParseHeaderLine(args[0], "pc config header set")
-				if err != nil {
-					return err
 				}
 				retainedHeaders := profile.Headers
 				if rebindHeaders {
@@ -293,6 +294,29 @@ func newConfigGetCmd() *cobra.Command {
 			return nil
 		},
 	}
+}
+
+// warnSensitiveHeaderArgv warns without reflecting either the header name or
+// value, since credential-like values supplied on argv can leak to shell
+// history and process listings. False means the name is an ordinary route.
+func warnSensitiveHeaderArgv(name string) bool {
+	if !config.SensitiveHeaderName(name) {
+		return false
+	}
+	fmt.Fprintln(stderrWriter(), "[pc] warning: credential-like custom header values supplied on argv may leak to shell history and the process table; prefer PVE_CLI_HEADERS")
+	return true
+}
+
+func warnSensitiveHeaderArgvLine(line, source string) bool {
+	rawName, _, ok := strings.Cut(line, ":")
+	if !ok {
+		return false
+	}
+	name, err := config.CanonicalHeaderName(strings.TrimSpace(rawName), source)
+	if err != nil {
+		return false
+	}
+	return warnSensitiveHeaderArgv(name)
 }
 
 func newConfigSetCmd() *cobra.Command {
@@ -667,7 +691,11 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 					if len(committedHeaders) > 0 && !config.HeadersMatch(committedProfile, provider, server) {
 						committedHeaders = nil
 					}
-					committedRoute := newLoginHeaderRoute(provider, server, committedHeaders)
+					normalizedCommittedHeaders, err := config.NormalizeHeaders(committedHeaders, fmt.Sprintf("profile %q headers", profile))
+					if err != nil {
+						return err
+					}
+					committedRoute := newLoginHeaderRoute(provider, server, normalizedCommittedHeaders)
 					concurrentRouteChange := !sameLoginHeaderRoute(committedRoute, ticketVerificationInitialCommittedRoute)
 					if concurrentRouteChange && !sameLoginHeaderRoute(committedRoute, ticketVerificationEffectiveRoute) {
 						return fmt.Errorf("saved header route changed during login and differs from the route verified; re-run `pc auth login` to verify the current route before committing credentials")

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ciroiriarte/pve-cli/internal/config"
 	"github.com/zalando/go-keyring"
 )
 
@@ -78,14 +79,22 @@ func NewKeyringTicketCache(service, provider, server, user string, route ...stri
 			_, _ = h.Write(size[:])
 			_, _ = h.Write([]byte(value))
 		}
-		writeField(provider)
+		digestProvider := strings.ToLower(strings.TrimSpace(provider))
+		if digestProvider == "" {
+			digestProvider = "pve"
+		}
+		writeField(digestProvider)
 		writeField(user)
-		// Keep the URL exactly as configured apart from the historical trailing
-		// slash trim. In particular, endpoint path case can select a different
-		// gateway and must remain part of the digest input.
-		writeField(strings.TrimRight(server, "/"))
+		endpoint := strings.TrimRight(server, "/")
+		if canonical, ok := config.NormalizeEndpoint(digestProvider, server); ok {
+			endpoint = canonical
+		}
+		// Config resolution owns endpoint identity: default ports, host/scheme
+		// case, and escaped-path normalization match header binding. Its path
+		// normalization deliberately preserves path case and encoded separators.
+		writeField(endpoint)
 		writeField(route[0])
-		key = "ticket-headers:v2:" + hex.EncodeToString(h.Sum(nil))
+		key = "ticket-headers:v3:" + hex.EncodeToString(h.Sum(nil))
 	}
 	return &KeyringTicketCache{Service: service, Key: key}
 }

@@ -18,10 +18,11 @@ import (
 )
 
 const (
-	configLockWorkerEnv = "PC_TEST_CONFIG_LOCK_WORKER"
-	configLockPathEnv   = "PC_TEST_CONFIG_LOCK_PATH"
-	configLockRootEnv   = "PC_TEST_CONFIG_LOCK_ROOT"
-	configLockReadyLine = "CONFIG_FILE_LOCK_ATTEMPTED"
+	configLockWorkerEnv   = "PC_TEST_CONFIG_LOCK_WORKER"
+	configLockPathEnv     = "PC_TEST_CONFIG_LOCK_PATH"
+	configLockRootEnv     = "PC_TEST_CONFIG_LOCK_ROOT"
+	configLockReadyLine   = "CONFIG_FILE_LOCK_ATTEMPTED"
+	configLockBlockedLine = "CONFIG_FILE_LOCK_BLOCKED"
 )
 
 // Two processes with disjoint system-lock namespaces must still serialize
@@ -76,12 +77,18 @@ func TestConfigFileLockProtectsSharedYAMLAcrossDisjointSystemLocks(t *testing.T)
 	var child *exec.Cmd
 	var cancel context.CancelFunc
 	childWaited := false
+	childStarted := false
+	childDone := make(chan error, 1)
 	defer func() {
 		release()
-		if child != nil && !childWaited {
+		if childStarted && !childWaited {
 			cancel()
-			_ = child.Wait()
-			childWaited = true
+			select {
+			case <-childDone:
+				childWaited = true
+			case <-time.After(5 * time.Second):
+				t.Errorf("config-lock worker did not exit during cleanup")
+			}
 		}
 		if !parentJoined {
 			<-parentDone
@@ -110,13 +117,25 @@ func TestConfigFileLockProtectsSharedYAMLAcrossDisjointSystemLocks(t *testing.T)
 	if err := child.Start(); err != nil {
 		t.Fatal(err)
 	}
+	childStarted = true
+	go func() { childDone <- child.Wait() }()
 	ready := make(chan error, 1)
+	blocked := make(chan error, 1)
 	go func() {
-		line, err := bufio.NewReader(stdout).ReadString('\n')
+		reader := bufio.NewReader(stdout)
+		line, err := reader.ReadString('\n')
 		if err == nil && strings.TrimSpace(line) != configLockReadyLine {
 			err = fmt.Errorf("unexpected child readiness line %q", line)
 		}
 		ready <- err
+		if err != nil {
+			return
+		}
+		line, err = reader.ReadString('\n')
+		if err == nil && strings.TrimSpace(line) != configLockBlockedLine {
+			err = fmt.Errorf("unexpected child lock result %q", line)
+		}
+		blocked <- err
 	}()
 	select {
 	case err := <-ready:
@@ -126,13 +145,32 @@ func TestConfigFileLockProtectsSharedYAMLAcrossDisjointSystemLocks(t *testing.T)
 	case <-time.After(5 * time.Second):
 		t.Fatal("child did not attempt the shared config-file lock")
 	}
+	select {
+	case err := <-blocked:
+		if err != nil {
+			t.Fatalf("wait for child config-lock contention: %v (stderr %q)", err, childStderr.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("child did not report that the parent-held config lock blocked acquisition")
+	}
+	select {
+	case err := <-childDone:
+		childWaited = true
+		t.Fatalf("config-lock worker exited before the parent released its lock: %v", err)
+	case <-time.After(100 * time.Millisecond):
+		// The worker reported an actual failed lock attempt and remains blocked.
+	}
 
 	release()
-	if err := child.Wait(); err != nil {
+	select {
+	case err := <-childDone:
 		childWaited = true
-		t.Fatalf("config-lock worker: %v (stderr %q)", err, childStderr.String())
+		if err != nil {
+			t.Fatalf("config-lock worker: %v (stderr %q)", err, childStderr.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("config-lock worker did not finish after parent released the lock (stderr %q)", childStderr.String())
 	}
-	childWaited = true
 	parentErr := <-parentDone
 	parentJoined = true
 	if parentErr != nil {
@@ -164,10 +202,15 @@ func runConfigLockWorker(t *testing.T) {
 		t.Fatal(err)
 	}
 	originalTry := tryLoginCredentialFileLock
-	var announced sync.Once
+	var announced, blocked sync.Once
 	tryLoginCredentialFileLock = func(ctx context.Context, lock *flock.Flock, retry time.Duration) (bool, error) {
 		if lock.Path() == configLockPath {
 			announced.Do(func() { fmt.Fprintln(os.Stdout, configLockReadyLine) })
+			acquired, err := lock.TryLock()
+			if !acquired {
+				blocked.Do(func() { fmt.Fprintln(os.Stdout, configLockBlockedLine) })
+			}
+			return acquired, err
 		}
 		return originalTry(ctx, lock, retry)
 	}

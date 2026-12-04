@@ -489,6 +489,9 @@ func TestTicketNonTFALoginKeepsScopedCache(t *testing.T) {
 	if err := tp.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	if got := cookieValue(t, tp); got != "PVE:plain" {
+		t.Fatalf("Refresh adopted a cached ticket: cookie = %q, want PVE:plain", got)
+	}
 	if !cache.ok || cache.c.Ticket != "PVE:old" || cache.deletes != 0 || cache.saves != 0 {
 		t.Errorf("non-TFA login must leave the scoped cache entry untouched: %+v", cache)
 	}

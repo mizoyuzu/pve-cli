@@ -1,6 +1,9 @@
 package auth
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"strconv"
 	"strings"
 	"testing"
@@ -27,8 +30,22 @@ func TestKeyringTicketCacheKeyIncludesOptionalRouteFingerprint(t *testing.T) {
 	}
 	keyA := NewKeyringTicketCache("svc", "pve", "https://h", "u@pam", "route-a").Key
 	keyB := NewKeyringTicketCache("svc", "pve", "https://h", "u@pam", "route-b").Key
-	if keyA == keyB || !strings.HasPrefix(keyA, "ticket-headers:v2:") || len(strings.TrimPrefix(keyA, "ticket-headers:v2:")) != 64 {
+	if keyA == keyB || !strings.HasPrefix(keyA, "ticket-headers:v3:") || len(strings.TrimPrefix(keyA, "ticket-headers:v3:")) != 64 {
 		t.Errorf("route-specific keys = %q and %q", keyA, keyB)
+	}
+}
+
+func TestKeyringTicketCacheRoutedKeyCanonicalizesEndpoint(t *testing.T) {
+	omittedPort := NewKeyringTicketCache("svc", "pve", "https://H/Cluster/", "u@pam", "route")
+	explicitPort := NewKeyringTicketCache("svc", "pve", "https://h:443/Cluster", "u@pam", "route")
+	if omittedPort.Key != explicitPort.Key {
+		t.Errorf("omitted and explicit HTTPS default ports differ: %q != %q", omittedPort.Key, explicitPort.Key)
+	}
+
+	encodedSeparator := NewKeyringTicketCache("svc", "pve", "https://h/gateway%2ftenant", "u@pam", "route")
+	literalSeparator := NewKeyringTicketCache("svc", "pve", "https://h/gateway/tenant", "u@pam", "route")
+	if encodedSeparator.Key == literalSeparator.Key {
+		t.Errorf("encoded and literal path separators collided: %q", encodedSeparator.Key)
 	}
 }
 
@@ -61,6 +78,38 @@ func TestKeyringTicketCacheRoutedKeyDoesNotReadAmbiguousLegacyRoute(t *testing.T
 	if got, ok := NewKeyringTicketCache("svc", provider, server, user, route).Load(); ok {
 		t.Fatalf("routed cache fell back to ambiguous legacy key: %+v", got)
 	}
+}
+
+func TestKeyringTicketCacheRoutedKeyDoesNotReadPreviousDigestVersion(t *testing.T) {
+	keyring.MockInit()
+	const (
+		provider = "pve"
+		server   = "https://h"
+		user     = "u@pam"
+		route    = "route-a"
+	)
+	oldKey := oldRoutedKeyV2(provider, user, server, route)
+	if err := keyring.Set("svc", oldKey, `{"user":"u@pam","ticket":"old-v2"}`); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := NewKeyringTicketCache("svc", provider, server, user, route).Load(); ok {
+		t.Fatalf("routed cache fell back to the previous endpoint identity: %+v", got)
+	}
+}
+
+func oldRoutedKeyV2(provider, user, server, route string) string {
+	h := sha256.New()
+	writeField := func(value string) {
+		var size [8]byte
+		binary.BigEndian.PutUint64(size[:], uint64(len(value)))
+		_, _ = h.Write(size[:])
+		_, _ = h.Write([]byte(value))
+	}
+	writeField(provider)
+	writeField(user)
+	writeField(strings.TrimRight(server, "/"))
+	writeField(route)
+	return "ticket-headers:v2:" + hex.EncodeToString(h.Sum(nil))
 }
 
 func TestKeyringTicketCacheRoutedKeyCannotCollideWithHeaderlessServerFragment(t *testing.T) {
