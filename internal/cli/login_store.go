@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/gofrs/flock"
@@ -30,6 +32,15 @@ const (
 // after the candidate account has been confirmed absent.
 var storeLoginCredential = keyring.Set
 
+// saveLoginProfileConfig lets command-level tests inject a deterministic config
+// commit failure after successful ticket verification.
+var saveLoginProfileConfig = config.Save
+
+// getLoginCredential and deleteLoginCredential keep the transaction's keyring
+// operations injectable for concurrency-safe tests.
+var getLoginCredential = keyring.Get
+var deleteLoginCredential = keyring.Delete
+
 // currentLoginOSUser is replaced in tests to simulate an unavailable home
 // directory without changing the process-wide OS account.
 var currentLoginOSUser = user.Current
@@ -42,17 +53,32 @@ var loginCredentialLockDirectoryOwnerCheck = verifyLoginLockDirectoryOwner
 // unlock is reported without changing a committed transaction's result.
 var unlockLoginCredentialFileLock = func(lock *flock.Flock) error { return lock.Unlock() }
 
+// tryLoginCredentialFileLock is a test seam for retrying platform-specific
+// lock-contention errors without depending on the host OS's fcntl behavior.
+var tryLoginCredentialFileLock = func(ctx context.Context, lock *flock.Flock, retry time.Duration) (bool, error) {
+	return lock.TryLockContext(ctx, retry)
+}
+
+func newLoginCredentialNonce() (string, error) {
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(nonce[:]), nil
+}
+
 // loginCredentialProcessGate prevents same-process lock attempts from opening
 // and closing multiple descriptors for the same inode on fcntl-based systems.
 // POSIX record locks belong to the process and closing any descriptor for the
 // inode can release them, even when another descriptor acquired the lock.
 var loginCredentialProcessGate = make(chan struct{}, 1)
 
-// commitLoginProfile serializes generated keyring credential allocation and the
-// config commit across all pc processes for this OS user, even when they use
-// different config files. The lock also covers rollback and high-water updates.
+// commitLoginProfile coordinates generated credential allocation and the config
+// commit among processes that share the selected OS lock inodes. The unique
+// account nonce keeps keyring writes isolated even when filesystem namespaces
+// differ; the lock also covers config edits, rollback, and high-water updates.
 func commitLoginProfile(path, profile, credential string, auth config.AuthConfig, update loginProfileUpdate) error {
-	return commitLoginProfileWithSave(path, profile, credential, auth, update, config.Save)
+	return commitLoginProfileWithSave(path, profile, credential, auth, update, saveLoginProfileConfig)
 }
 
 // commitLoginProfileWithSave allows tests to inject a failed/overlapping config
@@ -64,61 +90,73 @@ func commitLoginProfileWithSave(
 	saveConfig func(string, *config.File) error,
 ) error {
 	return withLoginCredentialLock(func() error {
-		f, err := config.Load(path)
-		if err != nil {
-			return err
-		}
-		if f.Profiles == nil {
-			f.Profiles = map[string]config.Profile{}
-		}
-		if f.Contexts == nil {
-			f.Contexts = map[string]config.Context{}
-		}
-
-		// Read both config references and the shared keyring high-water mark only
-		// after acquiring the lock. This keeps independent config files from
-		// allocating the same deterministic account concurrently.
-		stagedAccount, accountErr := nextUnusedLoginKeyringAccount(f, profile, readLoginKeyringGeneration(profile))
-		if accountErr != nil {
-			// A failed lookup is not evidence that the candidate is unused. Do not
-			// silently downgrade to plaintext config storage in this case.
-			return fmt.Errorf("inspect keyring before storing login credential: %w", accountErr)
-		}
-		credentialStoredInKeyring := false
-		if err := storeLoginCredential(keyringCredentialService, stagedAccount, credential); err != nil {
-			// Don't include the keyring's error text here: it is produced by an
-			// operation that received the credential and should not be trusted to
-			// redact it.
-			fmt.Fprintln(stderrWriter(), "[pc] keyring write failed; storing credential in config file")
-			auth.Secret = credential
-		} else {
-			credentialStoredInKeyring = true
-			auth.SecretRef = fmt.Sprintf("keyring://%s/%s", keyringCredentialService, stagedAccount)
-		}
-
-		update(f, auth)
-		if saveConfig == nil {
-			saveConfig = config.Save
-		}
-		if err := saveConfig(path, f); err != nil {
-			cleanupStagedLoginCredential(stagedAccount, credentialStoredInKeyring)
-			return err
-		}
-		if credentialStoredInKeyring {
-			generation := strings.TrimPrefix(stagedAccount, profile+":")
-			if err := keyring.Set(keyringGenerationService, "generation:"+profile, generation); err != nil {
-				fmt.Fprintf(stderrWriter(), "[pc] warning: could not record the keyring credential generation for profile %q: %v\n", profile, err)
-			}
-		}
-		return nil
+		return commitLoginProfileLocked(path, profile, credential, auth, update, saveConfig)
 	})
+}
+
+// commitLoginProfileLocked performs the config/keyring transaction. The caller
+// holds its chosen OS lock set; tests also exercise this body under deliberately
+// disjoint sets to prove credential isolation does not rely on inode sharing.
+func commitLoginProfileLocked(
+	path, profile, credential string,
+	auth config.AuthConfig,
+	update loginProfileUpdate,
+	saveConfig func(string, *config.File) error,
+) error {
+	f, err := config.Load(path)
+	if err != nil {
+		return err
+	}
+	if f.Profiles == nil {
+		f.Profiles = map[string]config.Profile{}
+	}
+	if f.Contexts == nil {
+		f.Contexts = map[string]config.Context{}
+	}
+
+	// The numeric generation is a best-effort per-profile high-water mark. The
+	// random suffix makes each staged keyring operation unique even when separate
+	// processes cannot share the same filesystem lock inode.
+	stagedAccount, accountErr := nextUnusedLoginKeyringAccount(f, profile, readLoginKeyringGeneration(profile))
+	if accountErr != nil {
+		// A failed lookup is not evidence that the candidate is unused. Do not
+		// silently downgrade to plaintext config storage in this case.
+		return fmt.Errorf("inspect keyring before storing login credential: %w", accountErr)
+	}
+	credentialStoredInKeyring := false
+	if err := storeLoginCredential(keyringCredentialService, stagedAccount, credential); err != nil {
+		// Don't include the keyring's error text here: it is produced by an
+		// operation that received the credential and should not be trusted to
+		// redact it.
+		fmt.Fprintln(stderrWriter(), "[pc] keyring write failed; storing credential in config file")
+		auth.Secret = credential
+	} else {
+		credentialStoredInKeyring = true
+		auth.SecretRef = fmt.Sprintf("keyring://%s/%s", keyringCredentialService, stagedAccount)
+	}
+
+	update(f, auth)
+	if saveConfig == nil {
+		saveConfig = config.Save
+	}
+	if err := saveConfig(path, f); err != nil {
+		cleanupStagedLoginCredential(stagedAccount, credentialStoredInKeyring)
+		return err
+	}
+	if credentialStoredInKeyring {
+		generation, _ := loginCredentialAccountGeneration(profile, stagedAccount)
+		if err := storeLoginCredential(keyringGenerationService, "generation:"+profile, generation); err != nil {
+			fmt.Fprintf(stderrWriter(), "[pc] warning: could not record the keyring credential generation for profile %q: %v\n", profile, err)
+		}
+	}
+	return nil
 }
 
 func cleanupStagedLoginCredential(account string, stored bool) {
 	if !stored {
 		return
 	}
-	if err := keyring.Delete(keyringCredentialService, account); err != nil && !errors.Is(err, keyring.ErrNotFound) {
+	if err := deleteLoginCredential(keyringCredentialService, account); err != nil && !errors.Is(err, keyring.ErrNotFound) {
 		fmt.Fprintf(os.Stderr, "[pc] warning: could not remove staged keyring credential after config save failed: %v\n", err)
 	}
 }
@@ -162,29 +200,50 @@ func withLoginCredentialLockPathLoaderTimeout(timeout time.Duration, loadPaths f
 }
 
 func acquireLoginCredentialFileLocks(ctx context.Context, paths []string) ([]*flock.Flock, error) {
+	if len(paths) == 0 {
+		return nil, fmt.Errorf("no shared login/config lock paths were selected")
+	}
 	locks := make([]*flock.Flock, 0, len(paths))
-	var blocked []string
 	for _, path := range paths {
 		lock := flock.New(path)
-		acquired, err := lock.TryLockContext(ctx, loginCredentialLockRetry)
-		if err != nil {
-			if ctx.Err() != nil {
-				warnLoginCredentialUnlockFailure(releaseLoginCredentialFileLocks(locks))
-				return nil, ctx.Err()
+		for {
+			acquired, err := tryLoginCredentialFileLock(ctx, lock, loginCredentialLockRetry)
+			if err != nil {
+				if ctx.Err() != nil {
+					warnLoginCredentialUnlockFailure(releaseLoginCredentialFileLocks(locks))
+					return nil, ctx.Err()
+				}
+				if !isLoginCredentialLockContention(err) {
+					warnLoginCredentialUnlockFailure(releaseLoginCredentialFileLocks(locks))
+					return nil, fmt.Errorf("lock shared login/config path %q: %w", path, err)
+				}
 			}
-			blocked = append(blocked, fmt.Sprintf("%q: %v", path, err))
-			continue
+			if acquired {
+				locks = append(locks, lock)
+				break
+			}
+			if err := waitForLoginCredentialLockRetry(ctx); err != nil {
+				warnLoginCredentialUnlockFailure(releaseLoginCredentialFileLocks(locks))
+				return nil, err
+			}
 		}
-		if !acquired {
-			warnLoginCredentialUnlockFailure(releaseLoginCredentialFileLocks(locks))
-			return nil, context.DeadlineExceeded
-		}
-		locks = append(locks, lock)
-	}
-	if len(locks) == 0 {
-		return nil, fmt.Errorf("no safe shared login/config lock could be acquired; blocked lock files: %s; ask an administrator to repair the shared lock roots or remove an untrusted lock path", strings.Join(blocked, "; "))
 	}
 	return locks, nil
+}
+
+func isLoginCredentialLockContention(err error) bool {
+	return errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EWOULDBLOCK)
+}
+
+func waitForLoginCredentialLockRetry(ctx context.Context) error {
+	timer := time.NewTimer(loginCredentialLockRetry)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 func releaseLoginCredentialFileLocks(locks []*flock.Flock) error {

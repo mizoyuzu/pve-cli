@@ -49,7 +49,7 @@ profiles:
     auth:
       type: token                                 # token | ticket
       token_id: "svc@pve!cli"
-      secret_ref: "keyring://pve-cli.credentials/homelab:1" # see "Secrets" below
+      secret_ref: "keyring://pve-cli.credentials/homelab:1:0123456789abcdef0123456789abcdef" # see "Secrets" below
     tls:
       fingerprint: "sha256:AB:CD:..."             # pin self-signed certs
       verify: true
@@ -61,7 +61,7 @@ profiles:
   corp-pdm:
     provider: pdm
     server: https://pdm.example:443
-    auth: { type: token, token_id: "svc@pdm!cli", secret_ref: "keyring://pve-cli.credentials/corp-pdm:1" }
+    auth: { type: token, token_id: "svc@pdm!cli", secret_ref: "keyring://pve-cli.credentials/corp-pdm:1:0123456789abcdef0123456789abcdef" }
     tls:  { ca_file: "/etc/ssl/certs/pdm-ca.pem" }
 ```
 
@@ -169,21 +169,30 @@ new header to the profile's current normalized endpoint.
 
 Each keyring-backed `pc auth login` stores a credential in the separate
 `pve-cli.credentials` service under the next generation account
-(`<profile>:<n>`, for example `keyring://pve-cli.credentials/lab:1`) and points
-the saved profile at that entry. Keeping generated credentials out of the
+(`<profile>:<n>:<nonce>`, for example
+`keyring://pve-cli.credentials/lab:1:0123456789abcdef0123456789abcdef`) and points
+the saved profile at that entry. The 128-bit random nonce makes each login's
+staged account unique even when processes share a keyring but do not share the
+same filesystem lock inode. Older deterministic `<profile>:<n>` references
+remain valid and advance the numeric generation when encountered. Keeping
+generated credentials out of the
 `pve-cli` service prevents older binaries—which use unrestricted profile names
 in that namespace—from overwriting them. Existing hand-authored
 `keyring://pve-cli/<key>` references remain supported, and the `pve-cli`
-service continues to hold cached TFA tickets. The committed generation
-high-water mark is tracked in a third OS keyring metadata service
-(`pve-cli.generation`, account `generation:<profile>`), so restoring an older
-config cannot cause a committed generation to be reused and metadata cannot
-overwrite a credential account. Before writing a candidate, login also checks
-that it is absent from the credential keyring; existing accounts are skipped,
-including accounts referenced by another config file and orphaned entries. If a
-login is interrupted after writing the credential but before saving the config,
-that generation may remain orphaned and later logins skip it rather than
-overwriting it. Failed config saves remove only the newly staged account.
+service continues to hold cached TFA tickets. The numeric generation is tracked
+as a best-effort high-water mark in a third OS keyring metadata service
+(`pve-cli.generation`, account `generation:<profile>`); with shared locks this
+keeps restoring an older config from reusing a committed generation, and the
+metadata namespace cannot overwrite a credential account. If isolated processes
+reuse a numeric generation, the random nonce still prevents account reuse.
+Before writing, login confirms the legacy
+deterministic candidate and the new operation-unique account are absent; a
+keyring lookup error aborts rather than falling back to plaintext. Failed config
+saves remove only that login's unique staged account. If a process is interrupted
+after writing the credential but before saving the config, the unique account
+may remain orphaned; there is no automatic keyring-wide orphan sweep, and later
+logins never reuse or delete that operation's account. The numeric generation
+may be reused with a different nonce when no committed high-water mark exists.
 Login commits and config read-modify-write commands use per-user OS advisory
 locks in private directories named
 `pve-cli-auth-lock-<user-id-hash>/auth-login.lock`. `pc` checks fixed, ordered,
@@ -197,8 +206,13 @@ runtime directory exists or not. Each process locks every candidate where it
 can safely establish its private, owner-verified lock directory, in that fixed
 order. This keeps processes mutually excluded when one candidate is blocked
 and a later candidate is used, or when an earlier candidate becomes available
-later. The lock is held through keyring writes, config saves, rollback, and the
-high-water update. Same-process transactions are gated before opening the OS
+later, provided those processes resolve the candidate paths to the same inodes.
+Different mount namespaces can expose different inodes at identical paths, so
+these advisory locks are best-effort coordination for config edits and the
+numeric high-water mark—not the correctness boundary for keyring credential
+uniqueness. The random account nonce provides that isolation. The lock is held
+through keyring writes, config saves, rollback, and the high-water update.
+Same-process transactions are gated before opening the OS
 locks, which is necessary for process-associated `fcntl` locks. Acquisition is
 bounded to 30 seconds; if another login/config edit still holds a lock, the
 command asks you to retry.
@@ -234,7 +248,7 @@ pc auth login https://pve1.example:8006 --user root@pam
 …which writes:
 
 ```yaml
-auth: { type: ticket, user: "root@pam", secret_ref: "keyring://pve-cli.credentials/default:1" }
+auth: { type: ticket, user: "root@pam", secret_ref: "keyring://pve-cli.credentials/default:1:0123456789abcdef0123456789abcdef" }
 ```
 
 The password is the profile "secret" (keyring/env/inline, as below). Provide it
@@ -256,14 +270,18 @@ When a code is given (or stdin is a terminal), `auth login` performs the login
 against the server: a wrong password or a rejected code fails with exit code 2
 and saves nothing. A server that can't be reached only warns. Without a code
 and without a terminal, login stays offline, as for non-TFA users.
+The verified TFA ticket is staged in memory and written to the reusable keyring
+ticket cache only after the profile/config commit succeeds. A failed lock,
+keyring lookup, or config save discards the staged ticket and leaves any prior
+cached ticket untouched.
 If profile headers or their endpoint binding change while ticket verification
-is in progress, login keeps the reloaded headers but warns that verification
-applied to the previous route; re-run `pc auth login` to verify the current
-route.
-If `--header` or `PVE_CLI_HEADERS` changes the route used for ticket verification,
-login warns that those headers are not saved in the profile. Later commands
-without those overrides use the saved profile route; re-run `pc auth login`
-without the overrides to verify that saved route.
+is in progress, login keeps the reloaded headers and warns only when the
+committed effective route differs from the route that was verified. A concurrent
+header edit that saves exactly the route already verified needs no warning.
+If `--header` or `PVE_CLI_HEADERS` changes the route and that override remains
+unsaved after the commit, login warns; later commands without those overrides
+use the saved profile route. Re-run `pc auth login` without the overrides to
+verify that saved route.
 
 The password alone can't produce a ticket for a TFA user, so the TFA-confirmed
 ticket is cached in the OS keyring (entry `ticket:<provider>:<user>@<server>` under the
@@ -297,7 +315,8 @@ The `secret_ref` field dereferences a secret instead of storing it in plaintext:
 
 - `keyring://<service>/<key>` — OS keyring (Secret Service / Keychain / WinCred).
   `pc auth login` writes generated credentials to
-  `keyring://pve-cli.credentials/<profile>:<generation>`. Existing
+  `keyring://pve-cli.credentials/<profile>:<generation>:<nonce>`; old
+  `<profile>:<generation>` refs remain supported. Existing
   `keyring://pve-cli/<key>` references continue to resolve; `pve-cli` also
   remains the service for cached TFA tickets.
 - `env:NAME` — read from environment variable `NAME`.

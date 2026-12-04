@@ -1,14 +1,17 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -135,7 +138,118 @@ func totpEnv(t *testing.T) {
 	keyring.MockInit()
 	t.Setenv("PVE_CLI_CONFIG", filepath.Join(t.TempDir(), "config.yaml"))
 	t.Setenv("PVE_CLI_OTP", "")
+	t.Setenv("PVE_CLI_SERVER", "")
 	t.Setenv("PC_TEST_TOTP_PW", totpPW)
+}
+
+const (
+	authLoginWorkerEnv       = "PC_TEST_AUTH_LOGIN_WORKER"
+	authLoginWorkerArgsEnv   = "PC_TEST_AUTH_LOGIN_ARGS"
+	authLoginWorkerStderrEnv = "PC_TEST_AUTH_LOGIN_STDERR"
+	authLoginWorkerConfigEnv = "PC_TEST_AUTH_LOGIN_CONFIG"
+)
+
+type authLoginChildProcess struct {
+	cmd        *exec.Cmd
+	cancel     context.CancelFunc
+	stdout     bytes.Buffer
+	stderr     bytes.Buffer
+	stderrFile string
+	waited     bool
+}
+
+func TestAuthLoginProcessWorker(t *testing.T) {
+	if os.Getenv(authLoginWorkerEnv) != "1" {
+		t.Skip("subprocess worker")
+	}
+	keyring.MockInit()
+	var args []string
+	if err := json.Unmarshal([]byte(os.Getenv(authLoginWorkerArgsEnv)), &args); err != nil {
+		t.Fatalf("decode auth login worker args: %v", err)
+	}
+	t.Setenv("PVE_CLI_CONFIG", os.Getenv(authLoginWorkerConfigEnv))
+	t.Setenv("PVE_CLI_SERVER", "")
+	t.Setenv("PVE_CLI_OTP", "")
+	t.Setenv("PVE_CLI_HEADERS", "")
+	t.Setenv("PVE_CLI_PROFILE", "")
+	t.Setenv("PVE_CLI_CONTEXT", "")
+	var loginErr error
+	stderr := captureStderr(t, func() { _, loginErr = runCLI(t, args...) })
+	if loginErr != nil {
+		t.Fatalf("subprocess auth login: %v (stderr %q)", loginErr, stderr)
+	}
+	if err := os.WriteFile(os.Getenv(authLoginWorkerStderrEnv), []byte(stderr), 0o600); err != nil {
+		t.Fatalf("write auth login worker stderr: %v", err)
+	}
+}
+
+func startAuthLoginChildProcess(t *testing.T, configPath string, args ...string) *authLoginChildProcess {
+	t.Helper()
+	encodedArgs, err := json.Marshal(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stderrFile := filepath.Join(t.TempDir(), "auth-login.stderr")
+	ctx, cancel := context.WithCancel(context.Background())
+	child := &authLoginChildProcess{cancel: cancel, stderrFile: stderrFile}
+	child.cmd = exec.CommandContext(ctx, os.Args[0], "-test.run=^TestAuthLoginProcessWorker$")
+	child.cmd.Stdout = &child.stdout
+	child.cmd.Stderr = &child.stderr
+	overrides := map[string]string{
+		authLoginWorkerEnv:       "1",
+		authLoginWorkerArgsEnv:   string(encodedArgs),
+		authLoginWorkerStderrEnv: stderrFile,
+		authLoginWorkerConfigEnv: configPath,
+		"PVE_CLI_CONFIG":         configPath,
+		"PVE_CLI_SERVER":         "",
+		"PVE_CLI_OTP":            "",
+		"PVE_CLI_HEADERS":        "",
+		"PVE_CLI_PROFILE":        "",
+		"PVE_CLI_CONTEXT":        "",
+		"PC_TEST_TOTP_PW":        totpPW,
+	}
+	for _, entry := range os.Environ() {
+		key, _, _ := strings.Cut(entry, "=")
+		if _, replaced := overrides[key]; !replaced {
+			child.cmd.Env = append(child.cmd.Env, entry)
+		}
+	}
+	for key, value := range overrides {
+		child.cmd.Env = append(child.cmd.Env, key+"="+value)
+	}
+	if err := child.cmd.Start(); err != nil {
+		cancel()
+		t.Fatalf("start auth login worker: %v", err)
+	}
+	t.Cleanup(func() {
+		if !child.waited {
+			child.cancel()
+			_ = child.cmd.Wait()
+			child.waited = true
+		}
+	})
+	return child
+}
+
+func (p *authLoginChildProcess) wait(timeout time.Duration) error {
+	done := make(chan error, 1)
+	go func() { done <- p.cmd.Wait() }()
+	select {
+	case err := <-done:
+		p.waited = true
+		p.cancel()
+		return err
+	case <-time.After(timeout):
+		p.cancel()
+		err := <-done // kill and join the child before returning to cleanup
+		p.waited = true
+		return fmt.Errorf("auth login child exceeded %s (exit: %v)", timeout, err)
+	}
+}
+
+func (p *authLoginChildProcess) capturedStderr() (string, error) {
+	data, err := os.ReadFile(p.stderrFile)
+	return string(data), err
 }
 
 func totpLogin(ts *totpServer, extra ...string) []string {
@@ -470,38 +584,27 @@ func TestAuthLoginTicketCacheIsScopedToEffectiveHeaderRoute(t *testing.T) {
 }
 
 func TestAuthLoginRestoresPreviousCredentialWhenConfigSaveFails(t *testing.T) {
-	keyring.MockInit()
+	totpEnv(t)
 	noTTY(t)
-	dir := t.TempDir()
-	if err := os.Chmod(dir, 0o500); err != nil {
-		t.Fatal(err)
-	}
-	probePath := filepath.Join(dir, "write-probe")
-	probe, probeErr := os.Create(probePath)
-	if probeErr == nil {
-		_ = probe.Close()
-		_ = os.Remove(probePath)
-	}
-	if err := os.Chmod(dir, 0o700); err != nil {
-		t.Fatalf("restore temp directory permissions after write probe: %v", err)
-	}
-	if probeErr == nil {
-		t.Skip("directory mode 0500 still permits writes (likely root or ACL permissions); cannot test config-save rollback")
-	}
-	if !os.IsPermission(probeErr) {
-		t.Fatalf("write probe failed for a reason other than permissions: %v", probeErr)
-	}
-	path := filepath.Join(dir, "config.yaml")
-	t.Setenv("PVE_CLI_CONFIG", path)
-	t.Setenv("PVE_CLI_OTP", "")
 	t.Setenv("PVE_CLI_HEADERS", "")
-	t.Setenv("PC_TEST_TOTP_PW", totpPW)
 	t.Setenv("PVE_CLI_PROFILE", "")
 	t.Setenv("PVE_CLI_CONTEXT", "")
-	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	path := config.DefaultPath()
 	if err := keyring.Set(keyringService, "lab", "old-password"); err != nil {
 		t.Fatal(err)
 	}
+	previousStore := storeLoginCredential
+	stagedCredentialAccount := ""
+	storeLoginCredential = func(service, account, secret string) error {
+		if service == keyringCredentialService {
+			stagedCredentialAccount = account
+		}
+		return previousStore(service, account, secret)
+	}
+	t.Cleanup(func() { storeLoginCredential = previousStore })
+	previousSave := saveLoginProfileConfig
+	saveLoginProfileConfig = func(string, *config.File) error { return fmt.Errorf("injected config save failure") }
+	t.Cleanup(func() { saveLoginProfileConfig = previousSave })
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api2/json/access/ticket", func(w http.ResponseWriter, r *http.Request) {
@@ -510,10 +613,6 @@ func TestAuthLoginRestoresPreviousCredentialWhenConfigSaveFails(t *testing.T) {
 		case r.PostForm.Get("password") == totpPW:
 			_, _ = w.Write([]byte(`{"data":{"username":"ops@pve","ticket":"PVE:!tfa!challenge:6560A2B1::s","NeedTFA":1}}`))
 		case r.PostForm.Get("tfa-challenge") != "" && r.PostForm.Get("password") == "totp:"+totpCode:
-			if err := os.Chmod(dir, 0o500); err != nil {
-				http.Error(w, "chmod config directory", http.StatusInternalServerError)
-				return
-			}
 			_, _ = w.Write([]byte(`{"data":{"username":"ops@pve","ticket":"PVE:ops@pve:6560A2B1::full","CSRFPreventionToken":"c"}}`))
 		default:
 			http.Error(w, "authentication failure", http.StatusUnauthorized)
@@ -521,6 +620,9 @@ func TestAuthLoginRestoresPreviousCredentialWhenConfigSaveFails(t *testing.T) {
 	})
 	ts := httptest.NewServer(mux)
 	defer ts.Close()
+	ticketCache := auth.NewKeyringTicketCache(keyringService, "pve", ts.URL, totpUser)
+	previousTicket := auth.CachedTicket{User: totpUser, Ticket: "PVE:previous-cached-ticket", Issued: time.Now()}
+	ticketCache.Save(previousTicket)
 	if err := config.Save(path, &config.File{Profiles: map[string]config.Profile{
 		"lab": {
 			Provider: "pve", Server: "https://old.example:8006",
@@ -532,17 +634,20 @@ func TestAuthLoginRestoresPreviousCredentialWhenConfigSaveFails(t *testing.T) {
 
 	_, err := runCLI(t, "auth", "login", ts.URL, "--user", totpUser, "--password-ref", "env:PC_TEST_TOTP_PW",
 		"--otp", totpCode, "--profile", "lab", "--fingerprint", "sha256:"+strings.Repeat("ab", 32))
-	if err == nil || !strings.Contains(err.Error(), "permission denied") {
+	if err == nil || !strings.Contains(err.Error(), "injected config save failure") {
 		t.Fatalf("auth login should fail when config cannot be saved, got %v", err)
-	}
-	if chmodErr := os.Chmod(dir, 0o700); chmodErr != nil {
-		t.Fatal(chmodErr)
 	}
 	if got, getErr := keyring.Get(keyringService, "lab"); getErr != nil || got != "old-password" {
 		t.Errorf("keyring credential after failed save = %q, %v; want old-password", got, getErr)
 	}
-	if _, getErr := keyring.Get(keyringCredentialService, "lab:1"); getErr == nil {
+	if stagedCredentialAccount == "" {
+		t.Fatal("failed transaction did not stage a generated credential account")
+	}
+	if _, getErr := keyring.Get(keyringCredentialService, stagedCredentialAccount); getErr == nil {
 		t.Error("failed config save left the staged generated credential in the keyring")
+	}
+	if got, ok := ticketCache.Load(); !ok || got.Ticket != previousTicket.Ticket {
+		t.Errorf("failed profile commit changed the existing cached TFA ticket: %+v, loaded=%t", got, ok)
 	}
 	f, loadErr := config.Load(path)
 	if loadErr != nil {
@@ -647,6 +752,10 @@ func TestAuthLoginReloadsHeadersBeforeSaving(t *testing.T) {
 			var releaseOnce sync.Once
 			releaseHandler := func() { releaseOnce.Do(func() { close(release) }) }
 			path := config.DefaultPath()
+			t.Cleanup(func() {
+				releaseHandler()
+				ts.Close()
+			})
 			headersServer := ""
 			if tc.rebindSkipped {
 				headersServer = "https://other-gateway.example:8006"
@@ -666,42 +775,16 @@ func TestAuthLoginReloadsHeadersBeforeSaving(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			type loginResult struct {
-				err    error
-				stderr string
-			}
-			// Closing done publishes result and lets both the normal path and cleanup
-			// wait without consuming a result channel more than once.
-			done := make(chan struct{})
-			var result loginResult
-			waitForLogin := func() bool {
-				select {
-				case <-done:
-					return true
-				case <-time.After(5 * time.Second):
-					return false
-				}
-			}
-			t.Cleanup(func() {
-				releaseHandler()
-				ts.Close()
-				if !waitForLogin() {
-					t.Error("auth login goroutine did not finish within 5 seconds")
-				}
-			})
-			go func() {
-				var loginErr error
-				stderr := captureStderr(t, func() {
-					_, loginErr = runCLI(t, "auth", "login", ts.URL, "--user", totpUser,
-						"--password-ref", "env:PC_TEST_TOTP_PW", "--profile", "tfa", "--otp", totpCode,
-						"--fingerprint", "sha256:"+strings.Repeat("ab", 32))
-				})
-				result = loginResult{err: loginErr, stderr: stderr}
-				close(done)
-			}()
+			child := startAuthLoginChildProcess(t, path, "auth", "login", ts.URL, "--user", totpUser,
+				"--password-ref", "env:PC_TEST_TOTP_PW", "--profile", "tfa", "--otp", totpCode,
+				"--fingerprint", "sha256:"+strings.Repeat("ab", 32))
 			select {
 			case <-entered:
 			case <-time.After(5 * time.Second):
+				child.cancel()
+				if err := child.wait(5 * time.Second); err != nil {
+					t.Fatalf("ticket verification did not reach the server; child exit: %v, stderr: %s", err, child.stderr.String())
+				}
 				t.Fatal("ticket verification did not reach the server")
 			}
 			if tc.removeHeader || tc.rebindSkipped {
@@ -722,11 +805,12 @@ func TestAuthLoginReloadsHeadersBeforeSaving(t *testing.T) {
 				}
 			}
 			releaseHandler()
-			if !waitForLogin() {
-				t.Fatal("auth login goroutine did not finish within 5 seconds")
+			if err := child.wait(5 * time.Second); err != nil {
+				t.Fatalf("auth login child: %v (stdout %q, stderr %q)", err, child.stdout.String(), child.stderr.String())
 			}
-			if result.err != nil {
-				t.Fatalf("auth login: %v (stderr %q)", result.err, result.stderr)
+			stderr, err := child.capturedStderr()
+			if err != nil {
+				t.Fatalf("read auth login child stderr: %v (stdout %q, stderr %q)", err, child.stdout.String(), child.stderr.String())
 			}
 			mu.Lock()
 			verifiedHeaders := append([]string(nil), gotHeaders...)
@@ -759,18 +843,109 @@ func TestAuthLoginReloadsHeadersBeforeSaving(t *testing.T) {
 				if !config.HeadersMatch(f.Profiles["tfa"], "pve", ts.URL) {
 					t.Errorf("reloaded headers were not bound to target server: %+v", f.Profiles["tfa"])
 				}
-				if !strings.Contains(result.stderr, "saved headers for profile \"tfa\" were not sent") {
-					t.Errorf("missing initial skipped-header warning: %q", result.stderr)
+				if !strings.Contains(stderr, "saved headers for profile \"tfa\" were not sent") {
+					t.Errorf("missing initial skipped-header warning: %q", stderr)
 				}
 			}
-			hasRouteWarning := strings.Contains(result.stderr, "saved header route changed during login")
+			hasRouteWarning := strings.Contains(stderr, "saved header route changed during login")
 			if hasRouteWarning != tc.wantRouteWarn {
-				t.Errorf("route warning presence = %t, want %t; stderr=%q", hasRouteWarning, tc.wantRouteWarn, result.stderr)
+				t.Errorf("route warning presence = %t, want %t; stderr=%q", hasRouteWarning, tc.wantRouteWarn, stderr)
 			}
-			if strings.Contains(result.stderr, "ticket verification used custom headers") {
-				t.Errorf("unexpected unsaved-override warning without overrides: %q", result.stderr)
+			if strings.Contains(stderr, "ticket verification used custom headers") {
+				t.Errorf("unexpected unsaved-override warning without overrides: %q", stderr)
 			}
 		})
+	}
+}
+
+func TestAuthLoginConcurrentHeaderEditMatchingOverrideDoesNotWarn(t *testing.T) {
+	totpEnv(t)
+	noTTY(t)
+	t.Setenv("PVE_CLI_HEADERS", "")
+	entered, release := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	releaseHandler := func() { releaseOnce.Do(func() { close(release) }) }
+	var mu sync.Mutex
+	var gotHeaders []string
+	requests := 0
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api2/json/access/ticket", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requests++
+		request := requests
+		gotHeaders = append(gotHeaders, r.Header.Get("X-Login-Route"))
+		mu.Unlock()
+		if request == 1 {
+			close(entered)
+			<-release
+			_, _ = w.Write([]byte(`{"data":{"username":"ops@pve","ticket":"PVE:!tfa!challenge:6560A2B1::s","NeedTFA":1}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":{"username":"ops@pve","ticket":"PVE:ops@pve:6560A2B1::full","CSRFPreventionToken":"c"}}`))
+	})
+	ts := httptest.NewServer(mux)
+	path := config.DefaultPath()
+	t.Cleanup(func() {
+		releaseHandler()
+		ts.Close()
+	})
+	if err := config.Save(path, &config.File{
+		CurrentContext: "tfa",
+		Contexts:       map[string]config.Context{"tfa": {Profile: "tfa"}},
+		Profiles: map[string]config.Profile{
+			"tfa": {
+				Provider: "pve", Server: ts.URL,
+				Auth:    config.AuthConfig{Type: "ticket", User: totpUser},
+				Headers: config.Headers{"X-Login-Route": "route-a"},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	child := startAuthLoginChildProcess(t, path, "auth", "login", ts.URL, "--user", totpUser,
+		"--password-ref", "env:PC_TEST_TOTP_PW", "--profile", "tfa", "--otp", totpCode,
+		"--header", "X-Login-Route: route-b", "--fingerprint", "sha256:"+strings.Repeat("ab", 32))
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		child.cancel()
+		_ = child.wait(5 * time.Second)
+		t.Fatal("ticket verification did not reach the server")
+	}
+	if _, err := runCLI(t, "config", "header", "set", "X-Login-Route: route-b"); err != nil {
+		t.Fatalf("concurrent config header set: %v", err)
+	}
+	releaseHandler()
+	if err := child.wait(5 * time.Second); err != nil {
+		t.Fatalf("auth login child: %v (stdout %q, stderr %q)", err, child.stdout.String(), child.stderr.String())
+	}
+	stderr, err := child.capturedStderr()
+	if err != nil {
+		t.Fatalf("read auth login child stderr: %v", err)
+	}
+	if strings.Contains(stderr, "saved header route changed during login") {
+		t.Errorf("route matching the verified override was reported as changed: %q", stderr)
+	}
+	if strings.Contains(stderr, "ticket verification used custom headers") {
+		t.Errorf("route saved concurrently was reported as an unsaved override: %q", stderr)
+	}
+	mu.Lock()
+	verifiedHeaders := append([]string(nil), gotHeaders...)
+	mu.Unlock()
+	if len(verifiedHeaders) != 2 {
+		t.Fatalf("ticket verification requests = %d, want 2; headers=%v", len(verifiedHeaders), verifiedHeaders)
+	}
+	for i, got := range verifiedHeaders {
+		if got != "route-b" {
+			t.Errorf("verification request %d header = %q, want route-b", i+1, got)
+		}
+	}
+	f, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := f.Profiles["tfa"].Headers["X-Login-Route"]; got != "route-b" {
+		t.Errorf("committed header route = %q, want route-b", got)
 	}
 }
 

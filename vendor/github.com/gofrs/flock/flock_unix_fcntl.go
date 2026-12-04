@@ -252,7 +252,7 @@ func (f *Flock) doLock(cmd cmdType, lt lockType, blocking bool) (bool, error) {
 	if err != nil {
 		f.doUnlock()
 
-		if cmd == tryLock && errors.Is(err, unix.EACCES) {
+		if cmd == tryLock && (errors.Is(err, unix.EACCES) || errors.Is(err, unix.EAGAIN)) {
 			return false, nil
 		}
 

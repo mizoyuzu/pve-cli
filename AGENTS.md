@@ -138,7 +138,10 @@ secret/password goes to the keyring (inline fallback only after a candidate
 account was confirmed absent and keyring `Set` failed), the profile records
 `auth.type` accordingly, and the TOFU fingerprint probe runs for both. If the
 candidate lookup fails, login aborts rather than risking an overwrite or
-plaintext fallback. Verify a login with `pc config test-auth`.
+plaintext fallback. Generated credential accounts are operation-unique
+(`<profile>:<generation>:<random nonce>`); filesystem locks coordinate config
+edits/high-water marks but are not relied on for keyring uniqueness. Verify a
+login with `pc config test-auth`.
 
 TFA (#18) lives in `auth.TicketProvider`, so `auth login` and runtime ticket
 acquisition share it: a `NeedTFA` / `…:!tfa!` challenge is answered with
@@ -146,6 +149,9 @@ acquisition share it: a `NeedTFA` / `…:!tfa!` challenge is answered with
 the `otpPrompter` TTY seam, else a KindAuth error, exit 2). The TFA-confirmed
 ticket is cached in the keyring (`ticket:<provider>:<user>@<server>`) and renewed with the
 ticket as password (no re-prompt); it is never written to the config file.
+During `auth login`, a verified TFA ticket stays in memory until the profile
+commit succeeds, so failed config saves do not publish it or replace an older
+cached ticket.
 Login failures are `*protocol.APIError`s, which the transport returns without
 retrying, so a bad code is never re-sent or re-prompted.
 

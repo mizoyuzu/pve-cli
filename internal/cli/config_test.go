@@ -337,6 +337,9 @@ func TestNextLoginKeyringAccountUsesNextUnreferencedGeneration(t *testing.T) {
 		{name: "current generated credential reference", profiles: map[string]config.Profile{
 			"lab": {Auth: config.AuthConfig{SecretRef: "keyring://pve-cli.credentials/lab:4"}},
 		}, want: "lab:5"},
+		{name: "nonce generation reference", profiles: map[string]config.Profile{
+			"lab": {Auth: config.AuthConfig{SecretRef: "keyring://pve-cli.credentials/lab:7:0123456789abcdef0123456789abcdef"}},
+		}, want: "lab:8"},
 		{name: "legacy reference", profiles: map[string]config.Profile{
 			"lab": {Auth: config.AuthConfig{SecretRef: "keyring://pve-cli/lab"}},
 		}, want: "lab:1"},
@@ -377,26 +380,24 @@ func TestAuthLoginGenerationSurvivesRestoringOlderConfig(t *testing.T) {
 			t.Fatalf("auth login: %v", err)
 		}
 	}
-	ref := func(want string) {
+	ref := func(want string) string {
 		t.Helper()
 		f, err := config.Load(path)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := f.Profiles["lab"].Auth.SecretRef; got != "keyring://pve-cli.credentials/"+want {
-			t.Fatalf("secret_ref = %q, want keyring://pve-cli.credentials/%s", got, want)
-		}
+		return generatedLoginAccountFromRef(t, f.Profiles["lab"].Auth.SecretRef, "lab", want)
 	}
 
 	login("credential-1")
-	ref("lab:1")
+	account1 := ref("1")
 	backup, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	login("credential-2")
-	ref("lab:2")
-	if got, err := keyring.Get(keyringCredentialService, "lab:2"); err != nil || got != "credential-2" {
+	account2 := ref("2")
+	if got, err := keyring.Get(keyringCredentialService, account2); err != nil || got != "credential-2" {
 		t.Fatalf("second credential = %q, %v; want credential-2", got, err)
 	}
 
@@ -404,12 +405,15 @@ func TestAuthLoginGenerationSurvivesRestoringOlderConfig(t *testing.T) {
 		t.Fatalf("restore first config: %v", err)
 	}
 	login("credential-3")
-	ref("lab:3")
-	if got, err := keyring.Get(keyringCredentialService, "lab:2"); err != nil || got != "credential-2" {
-		t.Errorf("restored-config login overwrote lab:2 credential: %q, %v", got, err)
+	account3 := ref("3")
+	if got, err := keyring.Get(keyringCredentialService, account2); err != nil || got != "credential-2" {
+		t.Errorf("restored-config login overwrote generation-2 credential %q: %q, %v", account2, got, err)
 	}
-	if got, err := keyring.Get(keyringCredentialService, "lab:3"); err != nil || got != "credential-3" {
+	if got, err := keyring.Get(keyringCredentialService, account3); err != nil || got != "credential-3" {
 		t.Errorf("third credential = %q, %v; want credential-3", got, err)
+	}
+	if account1 == account2 || account2 == account3 || account1 == account3 {
+		t.Errorf("successive login accounts are not unique: %q, %q, %q", account1, account2, account3)
 	}
 }
 
@@ -431,29 +435,27 @@ func TestAuthLoginGeneratedCredentialsAreIsolatedFromLegacyNamespace(t *testing.
 		t.Fatal(err)
 	}
 	// An older binary writes unrestricted profile-derived accounts under
-	// pve-cli. That write must not overwrite the generated pve-cli.credentials
-	// account with the same name.
+	// pve-cli; that legacy namespace remains isolated from generated credentials.
 	if err := keyring.Set(keyringService, "generation:lab:1", "old-version-value"); err != nil {
 		t.Fatal(err)
 	}
-	for profile, want := range map[string]string{
-		"generation:lab": "keyring://pve-cli.credentials/generation:lab:1",
-		"lab:1":          "keyring://pve-cli.credentials/lab:1:1",
+	for profile, wantGeneration := range map[string]string{
+		"generation:lab": "1",
+		"lab:1":          "1",
 	} {
 		p, ok := f.Profiles[profile]
 		if !ok {
 			t.Fatalf("profile %q missing from config", profile)
 		}
-		if p.Auth.SecretRef != want {
-			t.Errorf("profile %q secret_ref = %q, want %q", profile, p.Auth.SecretRef, want)
-		}
+		_ = generatedLoginAccountFromRef(t, p.Auth.SecretRef, profile, wantGeneration)
 		secret, getErr := config.ResolveSecretRef(p.Auth.SecretRef)
 		wantSecret := map[string]string{"generation:lab": "first-secret", "lab:1": "second-secret"}[profile]
 		if getErr != nil || secret != wantSecret {
 			t.Errorf("profile %q resolved credential = %q, %v; want %q", profile, secret, getErr, wantSecret)
 		}
 	}
-	if got, err := keyring.Get(keyringCredentialService, "generation:lab:1"); err != nil || got != "first-secret" {
+	firstAccount := generatedLoginAccountFromRef(t, f.Profiles["generation:lab"].Auth.SecretRef, "generation:lab", "1")
+	if got, err := keyring.Get(keyringCredentialService, firstAccount); err != nil || got != "first-secret" {
 		t.Errorf("generated credential after legacy write = %q, %v; want first-secret", got, err)
 	}
 	if got, err := keyring.Get(keyringService, "generation:lab:1"); err != nil || got != "old-version-value" {
@@ -480,13 +482,11 @@ func TestAuthLoginSkipsExistingOrphanedKeyringGeneration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := f.Profiles["lab"].Auth.SecretRef; got != "keyring://pve-cli.credentials/lab:2" {
-		t.Fatalf("secret_ref = %q, want keyring://pve-cli.credentials/lab:2", got)
-	}
+	account := generatedLoginAccountFromRef(t, f.Profiles["lab"].Auth.SecretRef, "lab", "2")
 	if got, err := keyring.Get(keyringCredentialService, "lab:1"); err != nil || got != "abandoned-credential" {
 		t.Errorf("orphaned keyring entry = %q, %v; want abandoned-credential unchanged", got, err)
 	}
-	if got, err := keyring.Get(keyringCredentialService, "lab:2"); err != nil || got != "new-credential" {
+	if got, err := keyring.Get(keyringCredentialService, account); err != nil || got != "new-credential" {
 		t.Errorf("new keyring entry = %q, %v; want new-credential", got, err)
 	}
 }
@@ -524,13 +524,11 @@ func TestAuthLoginDoesNotOverwriteCredentialReferencedByAnotherConfig(t *testing
 	if err != nil {
 		t.Fatalf("load config B: %v", err)
 	}
-	if got, want := fB.Profiles["lab"].Auth.SecretRef, "keyring://pve-cli.credentials/lab:2"; got != want {
-		t.Fatalf("config B secret_ref = %q, want %q", got, want)
-	}
+	account := generatedLoginAccountFromRef(t, fB.Profiles["lab"].Auth.SecretRef, "lab", "2")
 	if got, err := keyring.Get(keyringCredentialService, "lab:1"); err != nil || got != "config-a-secret" {
 		t.Errorf("config A keyring account = %q, %v; want original secret intact", got, err)
 	}
-	if got, err := keyring.Get(keyringCredentialService, "lab:2"); err != nil || got != "config-b-secret" {
+	if got, err := keyring.Get(keyringCredentialService, account); err != nil || got != "config-b-secret" {
 		t.Errorf("config B keyring account = %q, %v; want config-b-secret", got, err)
 	}
 }
@@ -560,7 +558,9 @@ func TestAuthLoginFallsBackInlineWhenCredentialSetFailsAfterCandidateCheck(t *te
 	previousStore := storeLoginCredential
 	candidateWasAbsent := false
 	storeLoginCredential = func(service, account, _ string) error {
-		if service != keyringCredentialService || account != "lab:1" {
+		generation, parsed := loginCredentialAccountGeneration("lab", account)
+		_, nonce, hasNonce := strings.Cut(strings.TrimPrefix(account, "lab:"), ":")
+		if service != keyringCredentialService || !parsed || generation != "1" || !hasNonce || !isLoginCredentialNonce(nonce) {
 			t.Errorf("unexpected candidate passed to keyring Set: %s/%s", service, account)
 		}
 		_, lookupErr := keyring.Get(service, account)
@@ -875,9 +875,7 @@ func TestConfigHeaderEditsSerializeWithLoginCommit(t *testing.T) {
 				t.Fatal(err)
 			}
 			profile := f.Profiles["home"]
-			if got, want := profile.Auth.SecretRef, "keyring://pve-cli.credentials/home:1"; got != want {
-				t.Errorf("login secret_ref after header %s = %q, want %q", tc.name, got, want)
-			}
+			generatedLoginAccountFromRef(t, profile.Auth.SecretRef, "home", "1")
 			if got, ok := profile.Headers["X-Keep"]; !ok || got != "keep" {
 				t.Errorf("login/header transaction lost retained header: %#v", profile.Headers)
 			}

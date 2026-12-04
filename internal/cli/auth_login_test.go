@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -18,6 +20,60 @@ import (
 	"github.com/gofrs/flock"
 	"github.com/zalando/go-keyring"
 )
+
+func generatedLoginAccountFromRef(t *testing.T, ref, profile, wantGeneration string) string {
+	t.Helper()
+	service, account, ok := parseKeyringRef(ref)
+	if !ok || service != keyringCredentialService {
+		t.Fatalf("secret_ref = %q, want generated credential service", ref)
+	}
+	generation, ok := loginCredentialAccountGeneration(profile, account)
+	if !ok || generation != wantGeneration {
+		t.Fatalf("secret_ref account = %q, want profile %q generation %q", account, profile, wantGeneration)
+	}
+	_, nonce, hasNonce := strings.Cut(strings.TrimPrefix(account, profile+":"), ":")
+	if !hasNonce || !isLoginCredentialNonce(nonce) {
+		t.Fatalf("generated account %q has no 128-bit nonce suffix", account)
+	}
+	return account
+}
+
+type synchronizedLoginCredentialStore struct {
+	mu     sync.Mutex
+	values map[string]string
+}
+
+func newSynchronizedLoginCredentialStore() *synchronizedLoginCredentialStore {
+	return &synchronizedLoginCredentialStore{values: make(map[string]string)}
+}
+
+func (s *synchronizedLoginCredentialStore) Get(service, account string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v, ok := s.values[service+"\x00"+account]
+	if !ok {
+		return "", keyring.ErrNotFound
+	}
+	return v, nil
+}
+
+func (s *synchronizedLoginCredentialStore) Set(service, account, value string) error {
+	s.mu.Lock()
+	s.values[service+"\x00"+account] = value
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *synchronizedLoginCredentialStore) Delete(service, account string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key := service + "\x00" + account
+	if _, ok := s.values[key]; !ok {
+		return keyring.ErrNotFound
+	}
+	delete(s.values, key)
+	return nil
+}
 
 // #8: `pc auth login --user` writes a ticket-auth profile. A pinned fingerprint
 // keeps login offline (no TOFU probe); --password avoids the interactive prompt.
@@ -219,10 +275,20 @@ func TestAuthLoginConcurrentTransactionsCommitDistinctCredentials(t *testing.T) 
 	if len(seenRefs) != 2 {
 		t.Errorf("committed %d distinct refs, want 2: %#v", len(seenRefs), seenRefs)
 	}
-	for _, generation := range []string{"lab:1", "lab:2"} {
-		ref := "keyring://pve-cli.credentials/" + generation
-		if !seenRefs[ref] {
-			t.Errorf("concurrent commits did not preserve generation ref %q: %#v", ref, seenRefs)
+	seenGenerations := map[string]bool{}
+	for ref := range seenRefs {
+		service, account, ok := parseKeyringRef(ref)
+		generation, generated := loginCredentialAccountGeneration("lab", account)
+		_, nonce, hasNonce := strings.Cut(strings.TrimPrefix(account, "lab:"), ":")
+		if !ok || service != keyringCredentialService || !generated || !hasNonce || !isLoginCredentialNonce(nonce) {
+			t.Errorf("concurrent commit ref %q is not a unique generated account", ref)
+			continue
+		}
+		seenGenerations[generation] = true
+	}
+	for _, generation := range []string{"1", "2"} {
+		if !seenGenerations[generation] {
+			t.Errorf("concurrent commits did not preserve generation %q: %#v", generation, seenGenerations)
 		}
 	}
 	if got, err := keyring.Get(keyringGenerationService, "generation:lab"); err != nil || got != "2" {
@@ -257,7 +323,8 @@ func TestAuthLoginGeneratedCredentialTransactionsSerializeAcrossConfigs(t *testi
 
 	failedResult := make(chan error, 1)
 	failedDone := make(chan struct{})
-	failedJoined := false
+	winnerDone := make(chan struct{})
+	winnerStartedWorker := false
 	go func() {
 		defer close(failedDone)
 		failedResult <- commitLoginProfileWithSave(
@@ -272,21 +339,15 @@ func TestAuthLoginGeneratedCredentialTransactionsSerializeAcrossConfigs(t *testi
 	}()
 	t.Cleanup(func() {
 		releaseFailed()
-		if failedJoined {
-			return
-		}
-		select {
-		case <-failedDone:
-			failedJoined = true
-		case <-time.After(5 * time.Second):
-			t.Error("failed transaction worker did not finish after releasing its save callback")
+		<-failedDone
+		if winnerStartedWorker {
+			<-winnerDone
 		}
 	})
 
 	select {
 	case <-failedAtSave:
 	case <-failedDone:
-		failedJoined = true
 		t.Fatalf("failed transaction returned before reaching the save callback: %v", <-failedResult)
 	case <-time.After(5 * time.Second):
 		t.Fatal("failed transaction did not reach its save callback")
@@ -317,46 +378,182 @@ func TestAuthLoginGeneratedCredentialTransactionsSerializeAcrossConfigs(t *testi
 		t.Fatal("a second advisory lock acquired the account transaction lock")
 	}
 
-	winnerStarted := make(chan struct{})
-	winnerDone := make(chan error, 1)
+	winnerResult := make(chan error, 1)
+	winnerStartedWorker = true
 	go func() {
-		close(winnerStarted)
-		winnerDone <- commitLoginProfile(
+		winnerResult <- commitLoginProfile(
 			winnerPath, "lab", "winner-secret", config.AuthConfig{Type: "token", TokenID: "svc@pve!cli"},
 			update("https://winner.example"),
 		)
+		close(winnerDone)
 	}()
-	<-winnerStarted
 	releaseFailed()
 
 	if err := <-failedResult; !errors.Is(err, failedSaveErr) {
 		t.Fatalf("failed transaction error = %v, want injected save error", err)
 	}
 	<-failedDone
-	failedJoined = true
-	if err := <-winnerDone; err != nil {
+	if err := <-winnerResult; err != nil {
 		t.Fatalf("winner transaction: %v", err)
 	}
+	<-winnerDone
 	f, err := config.Load(winnerPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	const winnerRef = "keyring://pve-cli.credentials/lab:1"
-	if got := f.Profiles["lab"].Auth.SecretRef; got != winnerRef {
-		t.Fatalf("winner secret_ref = %q, want %q", got, winnerRef)
+	winnerRef := f.Profiles["lab"].Auth.SecretRef
+	service, winnerAccount, ok := parseKeyringRef(winnerRef)
+	generation, generated := loginCredentialAccountGeneration("lab", winnerAccount)
+	if !ok || service != keyringCredentialService || !generated || generation != "1" {
+		t.Fatalf("winner secret_ref = %q, want generated lab generation 1", winnerRef)
 	}
 	secret, err := config.ResolveSecretRef(winnerRef)
 	if err != nil || secret != "winner-secret" {
 		t.Errorf("winner ref resolves to %q, %v; want winner-secret", secret, err)
 	}
-	if got, err := keyring.Get(keyringCredentialService, "lab:1"); err != nil || got != "winner-secret" {
+	if got, err := keyring.Get(keyringCredentialService, winnerAccount); err != nil || got != "winner-secret" {
 		t.Errorf("winner keyring account = %q, %v; want winner-secret", got, err)
 	}
 	if got, err := keyring.Get(keyringGenerationService, "generation:lab"); err != nil || got != "1" {
-		t.Errorf("failed transaction advanced committed generation to %q, %v; want 1", got, err)
+		t.Errorf("committed generation high-water = %q, %v; want 1", got, err)
 	}
 	if _, err := os.Stat(failedPath); !os.IsNotExist(err) {
 		t.Errorf("failed config unexpectedly exists (stat error %v)", err)
+	}
+}
+
+func TestAuthLoginUniqueCredentialsAcrossDisjointLockSets(t *testing.T) {
+	store := newSynchronizedLoginCredentialStore()
+	previousGet, previousSet, previousDelete := getLoginCredential, storeLoginCredential, deleteLoginCredential
+	getLoginCredential = store.Get
+	storeLoginCredential = store.Set
+	deleteLoginCredential = store.Delete
+	t.Cleanup(func() {
+		getLoginCredential, storeLoginCredential, deleteLoginCredential = previousGet, previousSet, previousDelete
+	})
+
+	root := t.TempDir()
+	failedPath := filepath.Join(root, "failed", "config.yaml")
+	winnerPath := filepath.Join(root, "winner", "config.yaml")
+	lockSetA := []string{filepath.Join(t.TempDir(), "auth-login.lock")}
+	lockSetB := []string{filepath.Join(t.TempDir(), "auth-login.lock")}
+	if lockSetA[0] == lockSetB[0] {
+		t.Fatal("test lock sets unexpectedly share a path")
+	}
+
+	saveEntered := make(chan struct {
+		path    string
+		account string
+	}, 2)
+	releaseSaves := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseSaves) }) }
+	failSaveErr := errors.New("injected save failure")
+	type result struct {
+		path string
+		err  error
+	}
+	results := make(chan result, 2)
+	var workers sync.WaitGroup
+	commit := func(path string, lockPaths []string, secret string) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		locks, err := acquireLoginCredentialFileLocks(ctx, lockPaths)
+		if err != nil {
+			return err
+		}
+		defer func() { warnLoginCredentialUnlockFailure(releaseLoginCredentialFileLocks(locks)) }()
+		return commitLoginProfileLocked(path, "lab", secret,
+			config.AuthConfig{Type: "token", TokenID: "svc@pve!cli"},
+			func(f *config.File, auth config.AuthConfig) {
+				f.Profiles["lab"] = config.Profile{Provider: "pve", Server: "https://" + filepath.Base(filepath.Dir(path)) + ".example", Auth: auth}
+				f.Contexts["lab"] = config.Context{Profile: "lab"}
+				f.CurrentContext = "lab"
+			},
+			func(path string, f *config.File) error {
+				_, account, ok := parseKeyringRef(f.Profiles["lab"].Auth.SecretRef)
+				if !ok {
+					return errors.New("transaction did not stage a keyring account")
+				}
+				saveEntered <- struct {
+					path    string
+					account string
+				}{path: path, account: account}
+				<-releaseSaves
+				if path == failedPath {
+					return failSaveErr
+				}
+				return config.Save(path, f)
+			},
+		)
+	}
+	for _, tx := range []struct {
+		path, secret string
+		locks        []string
+	}{
+		{path: failedPath, secret: "failed-secret", locks: lockSetA},
+		{path: winnerPath, secret: "winner-secret", locks: lockSetB},
+	} {
+		tx := tx
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			results <- result{path: tx.path, err: commit(tx.path, tx.locks, tx.secret)}
+		}()
+	}
+	t.Cleanup(func() {
+		release()
+		workers.Wait()
+	})
+
+	staged := make(map[string]string, 2)
+	for range 2 {
+		select {
+		case entry := <-saveEntered:
+			staged[entry.path] = entry.account
+		case <-time.After(5 * time.Second):
+			t.Fatal("overlapping transactions did not both reach config save")
+		}
+	}
+	release()
+	for range 2 {
+		got := <-results
+		if got.path == failedPath {
+			if !errors.Is(got.err, failSaveErr) {
+				t.Errorf("failed transaction error = %v, want injected save failure", got.err)
+			}
+		} else if got.err != nil {
+			t.Errorf("winning transaction: %v", got.err)
+		}
+	}
+	workers.Wait()
+
+	failedAccount, winnerAccount := staged[failedPath], staged[winnerPath]
+	if failedAccount == "" || winnerAccount == "" || failedAccount == winnerAccount {
+		t.Fatalf("overlapping transactions used non-unique accounts: failed=%q winner=%q", failedAccount, winnerAccount)
+	}
+	for _, account := range []string{failedAccount, winnerAccount} {
+		generation, ok := loginCredentialAccountGeneration("lab", account)
+		_, nonce, hasNonce := strings.Cut(strings.TrimPrefix(account, "lab:"), ":")
+		if !ok || generation != "1" || !hasNonce || !isLoginCredentialNonce(nonce) {
+			t.Errorf("account %q does not use generation 1 plus an operation nonce", account)
+		}
+	}
+	if _, err := store.Get(keyringCredentialService, failedAccount); !errors.Is(err, keyring.ErrNotFound) {
+		t.Errorf("failed save's staged account still exists: %v", err)
+	}
+	if got, err := store.Get(keyringCredentialService, winnerAccount); err != nil || got != "winner-secret" {
+		t.Errorf("failed save damaged winner's committed secret: %q, %v", got, err)
+	}
+	f, err := config.Load(winnerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := f.Profiles["lab"].Auth.SecretRef; got != "keyring://"+keyringCredentialService+"/"+winnerAccount {
+		t.Errorf("winner config ref = %q, want its unique account %q", got, winnerAccount)
+	}
+	if _, err := os.Stat(failedPath); !os.IsNotExist(err) {
+		t.Errorf("failed config was committed (stat error %v)", err)
 	}
 }
 
@@ -482,6 +679,7 @@ func TestLoginCredentialLockCandidateSetIsSharedAcrossProcesses(t *testing.T) {
 	const (
 		probeEnv = "PC_LOGIN_LOCK_CANDIDATES_PROBE"
 		rootsEnv = "PC_LOGIN_LOCK_CANDIDATE_ROOTS"
+		indexEnv = "PC_LOGIN_LOCK_CANDIDATE_INDEX"
 	)
 	if os.Getenv(probeEnv) == "1" {
 		current, err := user.Current()
@@ -492,9 +690,13 @@ func TestLoginCredentialLockCandidateSetIsSharedAcrossProcesses(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		err = withLoginCredentialLockPathsTimeout(paths, 100*time.Millisecond, func() error { return nil })
+		index, err := strconv.Atoi(os.Getenv(indexEnv))
+		if err != nil || index < 0 || index >= len(paths) {
+			t.Fatalf("invalid child candidate index %q for %d paths", os.Getenv(indexEnv), len(paths))
+		}
+		err = withLoginCredentialLockPathsTimeout(paths[index:index+1], 100*time.Millisecond, func() error { return nil })
 		if err == nil || !strings.Contains(err.Error(), "busy shared login/config lock") {
-			t.Fatalf("child process did not wait on the same candidate/fallback set: %v", err)
+			t.Fatalf("child process acquired locked candidate %d: %v", index, err)
 		}
 		return
 	}
@@ -533,18 +735,26 @@ func TestLoginCredentialLockCandidateSetIsSharedAcrossProcesses(t *testing.T) {
 		t.Fatal("parent did not acquire both candidate/fallback locks")
 	}
 
-	cmd := exec.Command(os.Args[0], "-test.run=^TestLoginCredentialLockCandidateSetIsSharedAcrossProcesses$")
-	cmd.Env = append(os.Environ(), probeEnv+"=1", rootsEnv+"="+strings.Join(roots, string(os.PathListSeparator)))
-	output, childErr := cmd.CombinedOutput()
+	for _, index := range []int{1, 0} { // fallback first, then the preferred candidate
+		cmd := exec.Command(os.Args[0], "-test.run=^TestLoginCredentialLockCandidateSetIsSharedAcrossProcesses$")
+		cmd.Env = append(os.Environ(), probeEnv+"=1", rootsEnv+"="+strings.Join(roots, string(os.PathListSeparator)), indexEnv+"="+strconv.Itoa(index))
+		output, childErr := cmd.CombinedOutput()
+		if childErr != nil {
+			releaseLocks()
+			if err := <-done; err != nil {
+				finished = true
+				t.Fatalf("parent lock transaction: %v", err)
+			}
+			finished = true
+			t.Fatalf("child candidate %d lock probe failed: %v\n%s", index, childErr, output)
+		}
+	}
 	releaseLocks()
 	if err := <-done; err != nil {
 		finished = true
 		t.Fatalf("parent lock transaction: %v", err)
 	}
 	finished = true
-	if childErr != nil {
-		t.Fatalf("child candidate/fallback lock probe failed: %v\n%s", childErr, output)
-	}
 }
 
 func setLoginLockTempEnv(t *testing.T, root string) {
@@ -590,8 +800,10 @@ func TestLoginCredentialLockRejectsPrecreatedForeignOwnedDirectory(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	foreignID := current.Uid + ".foreign"
-	if runtime.GOOS != "windows" {
+	foreignID := "S-1-5-21-111111111-222222222-333333333-4444"
+	if runtime.GOOS == "windows" && strings.EqualFold(foreignID, current.Uid) {
+		foreignID = "S-1-5-21-111111111-222222222-333333333-4445"
+	} else if runtime.GOOS != "windows" {
 		uid, parseErr := strconv.ParseUint(current.Uid, 10, 64)
 		if parseErr != nil {
 			t.Fatalf("parse current UID %q: %v", current.Uid, parseErr)
@@ -696,6 +908,65 @@ func TestLoginCredentialLockWaitIsBoundedAndReleasesCleanly(t *testing.T) {
 	}
 	if err := probe.Unlock(); err != nil {
 		t.Fatalf("release probe lock: %v", err)
+	}
+}
+
+func TestLoginCredentialLockRetriesEAGAIN(t *testing.T) {
+	originalTry := tryLoginCredentialFileLock
+	var attempts atomic.Int32
+	tryLoginCredentialFileLock = func(ctx context.Context, lock *flock.Flock, retry time.Duration) (bool, error) {
+		if attempts.Add(1) == 1 {
+			return false, syscall.EAGAIN
+		}
+		return lock.TryLockContext(ctx, retry)
+	}
+	t.Cleanup(func() { tryLoginCredentialFileLock = originalTry })
+
+	called := false
+	err := withLoginCredentialLockPathsTimeout([]string{filepath.Join(t.TempDir(), "eagain.lock")}, time.Second, func() error {
+		called = true
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("lock acquisition after EAGAIN: %v", err)
+	}
+	if !called || attempts.Load() < 2 {
+		t.Fatalf("contention was not retried: callback=%t attempts=%d", called, attempts.Load())
+	}
+}
+
+func TestLoginCredentialLockNonContentionErrorFailsClosed(t *testing.T) {
+	root := t.TempDir()
+	firstPath := filepath.Join(root, "first.lock")
+	secondPath := filepath.Join(root, "second.lock")
+	lockFailure := errors.New("injected lock I/O failure")
+	originalTry := tryLoginCredentialFileLock
+	tryLoginCredentialFileLock = func(ctx context.Context, lock *flock.Flock, retry time.Duration) (bool, error) {
+		if lock.Path() == secondPath {
+			return false, lockFailure
+		}
+		return lock.TryLockContext(ctx, retry)
+	}
+	t.Cleanup(func() { tryLoginCredentialFileLock = originalTry })
+
+	called := false
+	err := withLoginCredentialLockPathsTimeout([]string{firstPath, secondPath}, time.Second, func() error {
+		called = true
+		return nil
+	})
+	if !errors.Is(err, lockFailure) {
+		t.Fatalf("lock error = %v, want injected non-contention error", err)
+	}
+	if called {
+		t.Fatal("transaction ran with only a partial lock set")
+	}
+	probe := flock.New(firstPath)
+	acquired, probeErr := probe.TryLock()
+	if probeErr != nil || !acquired {
+		t.Fatalf("first lock remained held after later lock failure: acquired=%t err=%v", acquired, probeErr)
+	}
+	if err := probe.Unlock(); err != nil {
+		t.Fatalf("release first-lock probe: %v", err)
 	}
 }
 

@@ -18,7 +18,7 @@ import (
 	"golang.org/x/term"
 	"gopkg.in/yaml.v3"
 
-	"github.com/ciroiriarte/pve-cli/internal/auth"
+	pveauth "github.com/ciroiriarte/pve-cli/internal/auth"
 	"github.com/ciroiriarte/pve-cli/internal/config"
 	"github.com/ciroiriarte/pve-cli/internal/output"
 	"github.com/ciroiriarte/pve-cli/internal/protocol"
@@ -467,7 +467,7 @@ func newConfigTestAuthCmd(a *app) *cobra.Command {
 
 // tfaState describes the persisted two-factor ticket for a ticket profile.
 func tfaState(s *config.Settings) string {
-	c, ok := auth.NewKeyringTicketCache(keyringService, s.Provider, s.Server, s.User, config.HeadersFingerprint(s.Headers)).Load()
+	c, ok := pveauth.NewKeyringTicketCache(keyringService, s.Provider, s.Server, s.User, config.HeadersFingerprint(s.Headers)).Load()
 	otp := ""
 	if s.OTP != "" {
 		otp = "; PVE_CLI_OTP is set"
@@ -525,7 +525,7 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 			default:
 				return fmt.Errorf("invalid --provider %q: want pve, pdm or pbs", provider)
 			}
-			if auth.URLHasQueryOrFragment(args[0]) {
+			if pveauth.URLHasQueryOrFragment(args[0]) {
 				return fmt.Errorf("auth login: server URL must not include a query or fragment")
 			}
 			// PBS listens on 8007; fill it in when the URL names no port so
@@ -596,10 +596,8 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 			}
 
 			warnedHeadersMismatch := false
-			ticketVerificationHappened := false
-			var ticketVerificationUsedSavedHeadersFingerprint string
-			var ticketVerificationEffectiveHeadersFingerprint string
-			var ticketVerificationProfileHeadersFingerprint string
+			var ticketVerification ticketVerificationResult
+			var ticketVerificationInitialSavedRoute, ticketVerificationEffectiveRoute loginHeaderRoute
 			if auth.Type == "ticket" {
 				existing := f.Profiles[profile]
 				profileHeaders := existing.Headers
@@ -616,21 +614,19 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 				if err != nil {
 					return err
 				}
-				ticketVerificationUsedSavedHeadersFingerprint = config.HeadersFingerprint(normalizedProfileHeaders)
-				ticketVerificationEffectiveHeadersFingerprint = config.HeadersFingerprint(headers)
-				ticketVerificationProfileHeadersFingerprint = config.HeadersFingerprint(normalizedProfileHeaders)
-				verified, err := verifyTicketLogin(cmd.Context(), provider, server, user, cred, otp, otpRef, fingerprint, insecure, headers)
+				ticketVerificationInitialSavedRoute = newLoginHeaderRoute(provider, server, normalizedProfileHeaders)
+				ticketVerificationEffectiveRoute = newLoginHeaderRoute(provider, server, headers)
+				ticketVerification, err = verifyTicketLogin(cmd.Context(), provider, server, user, cred, otp, otpRef, fingerprint, insecure, headers)
 				if err != nil {
 					return err
 				}
-				ticketVerificationHappened = verified
 			}
 
-			// Serialize the final config/keyring transaction across pc processes,
-			// including processes using different config paths. The transaction
-			// reloads the profile after verification so concurrent header edits are
-			// preserved, then allocates, stores, saves, and commits the generation
-			// while holding the same per-user advisory lock.
+			// Coordinate the final config/keyring transaction with the per-user
+			// advisory lock. Operation-unique credential accounts remain isolated
+			// even if another process cannot share these lock inodes. Reload after
+			// verification so concurrent header edits are preserved, then stage,
+			// save, and commit the numeric generation.
 			err = commitLoginProfile(path, profile, cred, auth, func(f *config.File, savedAuth config.AuthConfig) {
 				if f.Profiles == nil {
 					f.Profiles = map[string]config.Profile{}
@@ -652,10 +648,21 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 						preservedHeadersServer = normalizedHeaderEndpoint(provider, server)
 					}
 				}
-				if ticketVerificationHappened {
-					if config.HeadersFingerprint(preservedHeaders) != ticketVerificationUsedSavedHeadersFingerprint {
+				if ticketVerification.Verified {
+					committedHeaders := preservedHeaders
+					committedProfile := config.Profile{
+						Provider: provider, Server: server, Headers: preservedHeaders, HeadersServer: preservedHeadersServer,
+					}
+					if len(committedHeaders) > 0 && !config.HeadersMatch(committedProfile, provider, server) {
+						committedHeaders = nil
+					}
+					committedRoute := newLoginHeaderRoute(provider, server, committedHeaders)
+					if !sameLoginHeaderRoute(committedRoute, ticketVerificationInitialSavedRoute) &&
+						!sameLoginHeaderRoute(committedRoute, ticketVerificationEffectiveRoute) {
 						fmt.Fprintf(stderrWriter(), "[pc] warning: the saved header route changed during login; ticket verification applied to the previous route; re-run `pc auth login` to verify the current route\n")
-					} else if ticketVerificationEffectiveHeadersFingerprint != ticketVerificationProfileHeadersFingerprint {
+					}
+					if !sameLoginHeaderRoute(ticketVerificationEffectiveRoute, committedRoute) &&
+						!sameLoginHeaderRoute(ticketVerificationEffectiveRoute, ticketVerificationInitialSavedRoute) {
 						fmt.Fprintf(stderrWriter(), "[pc] warning: ticket verification used custom headers from --header/PVE_CLI_HEADERS that are not saved in the profile; later commands without those overrides will use the saved route; re-run `pc auth login` without those overrides to verify the saved route\n")
 					}
 				}
@@ -678,6 +685,22 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 			})
 			if err != nil {
 				return err
+			}
+			if ticketVerification.TFA {
+				cache := pveauth.NewKeyringTicketCache(keyringService, provider, server, user, ticketVerificationEffectiveRoute.headersFingerprint)
+				if ticketVerification.StagedTicket != nil {
+					cache.Save(*ticketVerification.StagedTicket)
+				}
+				if cached, ok := cache.Load(); ok && cached.User == user && ticketVerification.StagedTicket != nil && cached.Ticket == ticketVerification.StagedTicket.Ticket {
+					fmt.Fprintln(stderrWriter(), "[pc] two-factor login OK; ticket cached in the keyring (renewed while in use; re-run with --otp after ~2h idle)")
+				} else {
+					fmt.Fprintln(stderrWriter(), "[pc] two-factor login OK, but no keyring is available to cache the ticket; each command will need PVE_CLI_OTP or a terminal prompt")
+				}
+			} else if ticketVerification.SupersededTicket != nil {
+				cache := pveauth.NewKeyringTicketCache(keyringService, provider, server, user, ticketVerificationEffectiveRoute.headersFingerprint)
+				if cached, ok := cache.Load(); ok && cached.Ticket == ticketVerification.SupersededTicket.Ticket {
+					cache.Delete()
+				}
 			}
 			fmt.Fprintf(os.Stdout, "saved profile %q and set it as the current context (%s)\n", profile, path)
 			// One-time onboarding nudge: the command tree is deep, so shell
@@ -717,6 +740,22 @@ func normalizedHeaderEndpoint(provider, server string) string {
 	return server
 }
 
+type loginHeaderRoute struct {
+	endpoint           string
+	headersFingerprint string
+}
+
+func newLoginHeaderRoute(provider, server string, headers config.Headers) loginHeaderRoute {
+	return loginHeaderRoute{
+		endpoint:           normalizedHeaderEndpoint(provider, server),
+		headersFingerprint: config.HeadersFingerprint(headers),
+	}
+}
+
+func sameLoginHeaderRoute(a, b loginHeaderRoute) bool {
+	return a.endpoint == b.endpoint && a.headersFingerprint == b.headersFingerprint
+}
+
 func profileHeadersEndpoint(profile config.Profile) string {
 	if profile.HeadersServer != "" {
 		return profile.HeadersServer
@@ -725,7 +764,7 @@ func profileHeadersEndpoint(profile config.Profile) string {
 }
 
 func readLoginKeyringGeneration(profile string) string {
-	generation, err := keyring.Get(keyringGenerationService, "generation:"+profile)
+	generation, err := getLoginCredential(keyringGenerationService, "generation:"+profile)
 	if err != nil || !isDecimalGeneration(generation) {
 		return ""
 	}
@@ -740,13 +779,10 @@ func nextLoginKeyringAccount(f *config.File, profile, keyringFloor string) strin
 		}
 	}
 	if f != nil {
-		profileSecretRef := f.Profiles[profile].Auth.SecretRef
-		if service, account, ok := parseKeyringRef(profileSecretRef); ok &&
-			(service == keyringService || service == keyringCredentialService) {
-			generationPrefix := profile + ":"
-			if strings.HasPrefix(account, generationPrefix) {
-				generation := strings.TrimPrefix(account, generationPrefix)
-				if isDecimalGeneration(generation) {
+		for profileName, p := range f.Profiles {
+			if service, account, ok := parseKeyringRef(p.Auth.SecretRef); ok &&
+				(service == keyringCredentialService || (profileName == profile && service == keyringService)) {
+				if generation, ok := loginCredentialAccountGeneration(profile, account); ok {
 					if currentGeneration, ok := new(big.Int).SetString(generation, 10); ok && currentGeneration.Cmp(maxGeneration) > 0 {
 						maxGeneration.Set(currentGeneration)
 					}
@@ -776,21 +812,63 @@ func nextLoginKeyringAccount(f *config.File, profile, keyringFloor string) strin
 	}
 }
 
-// nextUnusedLoginKeyringAccount never reuses an account that already exists in
-// the shared keyring. A different config file may reference it, or it may be an
-// orphan left by an interrupted login whose generation marker was not saved.
+// nextUnusedLoginKeyringAccount checks the deterministic legacy candidate and a
+// fresh operation-unique account before writing. Existing legacy accounts are
+// skipped, and random suffixes ensure an orphan from an interrupted login is
+// never reused even when its numeric generation has no committed marker.
 func nextUnusedLoginKeyringAccount(f *config.File, profile, keyringFloor string) (string, error) {
 	for {
-		account := nextLoginKeyringAccount(f, profile, keyringFloor)
-		_, err := keyring.Get(keyringCredentialService, account)
+		baseAccount := nextLoginKeyringAccount(f, profile, keyringFloor)
+		generation, _ := loginCredentialAccountGeneration(profile, baseAccount)
+		// Preserve deterministic-account compatibility: a key left by an older
+		// binary is never overwritten, even though new writes add a nonce.
+		_, err := getLoginCredential(keyringCredentialService, baseAccount)
+		if err == nil {
+			keyringFloor = generation
+			continue
+		}
+		if !errors.Is(err, keyring.ErrNotFound) {
+			return "", fmt.Errorf("check legacy candidate credential account %q: %w", baseAccount, err)
+		}
+		nonce, err := newLoginCredentialNonce()
+		if err != nil {
+			return "", fmt.Errorf("generate unique keyring credential account: %w", err)
+		}
+		account := baseAccount + ":" + nonce
+		_, err = getLoginCredential(keyringCredentialService, account)
 		if errors.Is(err, keyring.ErrNotFound) {
 			return account, nil
 		}
 		if err != nil {
 			return "", fmt.Errorf("check candidate credential account %q: %w", account, err)
 		}
-		keyringFloor = strings.TrimPrefix(account, profile+":")
+		keyringFloor = generation
 	}
+}
+
+func loginCredentialAccountGeneration(profile, account string) (string, bool) {
+	prefix := profile + ":"
+	if !strings.HasPrefix(account, prefix) {
+		return "", false
+	}
+	remainder := strings.TrimPrefix(account, prefix)
+	generation, nonce, hasNonce := strings.Cut(remainder, ":")
+	if !isDecimalGeneration(generation) || (hasNonce && !isLoginCredentialNonce(nonce)) {
+		return "", false
+	}
+	return generation, true
+}
+
+func isLoginCredentialNonce(nonce string) bool {
+	if len(nonce) != 32 {
+		return false
+	}
+	for _, digit := range nonce {
+		if !((digit >= '0' && digit <= '9') || (digit >= 'a' && digit <= 'f') || (digit >= 'A' && digit <= 'F')) {
+			return false
+		}
+	}
+	return true
 }
 
 func parseKeyringRef(ref string) (service, account string, ok bool) {
@@ -813,13 +891,37 @@ func isDecimalGeneration(generation string) bool {
 	return true
 }
 
+type ticketVerificationResult struct {
+	Verified         bool
+	TFA              bool
+	StagedTicket     *pveauth.CachedTicket
+	SupersededTicket *pveauth.CachedTicket
+}
+
+// stagedTicketCache captures tickets produced by auth login without publishing
+// them to the reusable OS keyring before the profile transaction commits.
+type stagedTicketCache struct {
+	ticket *pveauth.CachedTicket
+}
+
+func (c *stagedTicketCache) Load() (pveauth.CachedTicket, bool) { return pveauth.CachedTicket{}, false }
+
+func (c *stagedTicketCache) Save(ticket pveauth.CachedTicket) {
+	copy := ticket
+	copy.Cookies = append([]pveauth.CachedCookie(nil), ticket.Cookies...)
+	c.ticket = &copy
+}
+
+func (c *stagedTicketCache) Delete() { c.ticket = nil }
+
 // verifyTicketLogin performs a ticket login at `auth login` time when a
 // two-factor code was supplied (--otp, --otp-ref, PVE_CLI_OTP) or stdin is a
 // terminal, so bad credentials or a rejected code fail the login (nothing is
-// saved) and a two-factor ticket is cached for later commands. A server that
-// can't be reached only warns, like the certificate probe. Non-interactive
-// logins without a code stay offline, as before.
-func verifyTicketLogin(ctx context.Context, provider, server, user, password, otp, otpRef, fingerprint string, insecure bool, headers config.Headers) (bool, error) {
+// saved). TFA tickets are staged in memory and published only after the profile
+// commit succeeds. A server that can't be reached only warns, like the
+// certificate probe. Non-interactive logins without a code stay offline.
+func verifyTicketLogin(ctx context.Context, provider, server, user, password, otp, otpRef, fingerprint string, insecure bool, headers config.Headers) (ticketVerificationResult, error) {
+	var result ticketVerificationResult
 	// A TOTP code expires in seconds, so argv is acceptable for it; a typed
 	// response such as recovery:<key> stays valid until used, so warn (§7:
 	// security warnings go to stderr and are not TTY-gated).
@@ -829,10 +931,10 @@ func verifyTicketLogin(ctx context.Context, provider, server, user, password, ot
 	if otpRef != "" {
 		v, err := config.ResolveSecretRef(otpRef)
 		if err != nil {
-			return false, err
+			return result, err
 		}
 		if v == "" {
-			return false, fmt.Errorf("--otp-ref %s resolved to an empty code", otpRef)
+			return result, fmt.Errorf("--otp-ref %s resolved to an empty code", otpRef)
 		}
 		otp = v
 	}
@@ -841,34 +943,42 @@ func verifyTicketLogin(ctx context.Context, provider, server, user, password, ot
 	}
 	prompt := otpPrompter(user)
 	if otp == "" && prompt == nil {
-		return false, nil
+		return result, nil
 	}
 	hc, err := newTicketVerificationHTTPClient(transport.TLSConfig{Fingerprint: fingerprint, Insecure: insecure}, 0, config.HeaderFromMap(headers))
 	if err != nil {
-		return false, err
+		return result, err
 	}
-	tp, err := auth.NewProviderTicket(provider, keyringService, server, user, password, hc, config.HeadersFingerprint(headers))
+	tp, err := pveauth.NewProviderTicket(provider, keyringService, server, user, password, hc, config.HeadersFingerprint(headers))
 	if err != nil {
-		return false, err
+		return result, err
 	}
+	realCache := tp.Cache
 	tp.OTP, tp.PromptOTP = otp, prompt
-	cache := tp.Cache
+	cache := &stagedTicketCache{}
+	tp.Cache = cache
 	if err := tp.Refresh(ctx); err != nil {
 		var ae *protocol.APIError
 		if errors.As(err, &ae) {
-			return false, err
+			return result, err
 		}
 		fmt.Fprintf(os.Stderr, "[pc] could not verify the login against %s (%v); saving the profile anyway\n", server, err)
-		return false, nil
+		return result, nil
 	}
-	if tp.TFA() {
-		if c, ok := cache.Load(); ok && c.User == user {
-			fmt.Fprintln(os.Stderr, "[pc] two-factor login OK; ticket cached in the keyring (renewed while in use; re-run with --otp after ~2h idle)")
-		} else {
-			fmt.Fprintln(os.Stderr, "[pc] two-factor login OK, but no keyring is available to cache the ticket; each command will need PVE_CLI_OTP or a terminal prompt")
+	result.Verified = true
+	result.TFA = tp.TFA()
+	if cache.ticket != nil {
+		staged := *cache.ticket
+		staged.Cookies = append([]pveauth.CachedCookie(nil), cache.ticket.Cookies...)
+		result.StagedTicket = &staged
+	} else if !result.TFA && realCache != nil {
+		if previous, ok := realCache.Load(); ok {
+			copy := previous
+			copy.Cookies = append([]pveauth.CachedCookie(nil), previous.Cookies...)
+			result.SupersededTicket = &copy
 		}
 	}
-	return true, nil
+	return result, nil
 }
 
 // loginSecret resolves the login credential via the shared resolveSecretInput
