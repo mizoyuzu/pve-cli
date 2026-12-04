@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -164,9 +165,12 @@ func TestAuthLoginConcurrentTransactionsCommitDistinctCredentials(t *testing.T) 
 		err         error
 	}
 	results := make(chan result, len(transactions))
+	var workers sync.WaitGroup
 	for _, tx := range transactions {
 		tx := tx
+		workers.Add(1)
 		go func() {
+			defer workers.Done()
 			<-start
 			err := commitLoginProfile(tx.path, "lab", tx.secret,
 				config.AuthConfig{Type: "token", TokenID: "svc@pve!cli"},
@@ -181,12 +185,19 @@ func TestAuthLoginConcurrentTransactionsCommitDistinctCredentials(t *testing.T) 
 	}
 	close(start)
 
-	seenRefs := map[string]bool{}
+	committed := make([]result, 0, len(transactions))
 	for range transactions {
-		result := <-results
+		committed = append(committed, <-results)
+	}
+	workers.Wait()
+	for _, result := range committed {
 		if result.err != nil {
 			t.Fatalf("commit %s: %v", result.transaction.path, result.err)
 		}
+	}
+
+	seenRefs := map[string]bool{}
+	for _, result := range committed {
 		f, err := config.Load(result.transaction.path)
 		if err != nil {
 			t.Fatal(err)
@@ -228,6 +239,8 @@ func TestAuthLoginGeneratedCredentialTransactionsSerializeAcrossConfigs(t *testi
 	}
 	failedAtSave := make(chan struct{})
 	finishFailedSave := make(chan struct{})
+	var releaseFailedSave sync.Once
+	releaseFailed := func() { releaseFailedSave.Do(func() { close(finishFailedSave) }) }
 	failedSaveErr := errors.New("injected config save failure")
 	update := func(server string) loginProfileUpdate {
 		return func(f *config.File, auth config.AuthConfig) {
@@ -237,9 +250,12 @@ func TestAuthLoginGeneratedCredentialTransactionsSerializeAcrossConfigs(t *testi
 		}
 	}
 
-	failedDone := make(chan error, 1)
+	failedResult := make(chan error, 1)
+	failedDone := make(chan struct{})
+	failedJoined := false
 	go func() {
-		failedDone <- commitLoginProfileWithSave(
+		defer close(failedDone)
+		failedResult <- commitLoginProfileWithSave(
 			failedPath, "lab", "failed-secret", config.AuthConfig{Type: "token", TokenID: "svc@pve!cli"},
 			update("https://failed.example"),
 			func(string, *config.File) error {
@@ -249,7 +265,27 @@ func TestAuthLoginGeneratedCredentialTransactionsSerializeAcrossConfigs(t *testi
 			},
 		)
 	}()
-	<-failedAtSave
+	t.Cleanup(func() {
+		releaseFailed()
+		if failedJoined {
+			return
+		}
+		select {
+		case <-failedDone:
+			failedJoined = true
+		case <-time.After(5 * time.Second):
+			t.Error("failed transaction worker did not finish after releasing its save callback")
+		}
+	})
+
+	select {
+	case <-failedAtSave:
+	case <-failedDone:
+		failedJoined = true
+		t.Fatalf("failed transaction returned before reaching the save callback: %v", <-failedResult)
+	case <-time.After(5 * time.Second):
+		t.Fatal("failed transaction did not reach its save callback")
+	}
 
 	// A second descriptor must not acquire the lock while the first transaction
 	// has staged its account and is still able to clean it up.
@@ -273,11 +309,13 @@ func TestAuthLoginGeneratedCredentialTransactionsSerializeAcrossConfigs(t *testi
 		)
 	}()
 	<-winnerStarted
-	close(finishFailedSave)
+	releaseFailed()
 
-	if err := <-failedDone; !errors.Is(err, failedSaveErr) {
+	if err := <-failedResult; !errors.Is(err, failedSaveErr) {
 		t.Fatalf("failed transaction error = %v, want injected save error", err)
 	}
+	<-failedDone
+	failedJoined = true
 	if err := <-winnerDone; err != nil {
 		t.Fatalf("winner transaction: %v", err)
 	}
@@ -301,5 +339,51 @@ func TestAuthLoginGeneratedCredentialTransactionsSerializeAcrossConfigs(t *testi
 	}
 	if _, err := os.Stat(failedPath); !os.IsNotExist(err) {
 		t.Errorf("failed config unexpectedly exists (stat error %v)", err)
+	}
+}
+
+func TestLoginCredentialLockPathIgnoresXDGAndConfigOverrides(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("PVE_CLI_CONFIG", filepath.Join(t.TempDir(), "first.yaml"))
+	first, err := loginCredentialLockPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("PVE_CLI_CONFIG", filepath.Join(t.TempDir(), "second.yaml"))
+	second, err := loginCredentialLockPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first != second {
+		t.Errorf("login lock path changed with config environment: %q != %q", first, second)
+	}
+}
+
+func TestAuthLoginWithExplicitConfigWhenUserConfigDirUnavailable(t *testing.T) {
+	keyring.MockInitWithError(errors.New("keyring unavailable for test"))
+	t.Cleanup(keyring.MockInit)
+	cfg := filepath.Join(t.TempDir(), "explicit", "config.yaml")
+	t.Setenv("PVE_CLI_CONFIG", cfg)
+	t.Setenv("HOME", "")
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("APPDATA", "")
+	if _, err := os.UserConfigDir(); err == nil {
+		t.Fatal("test setup unexpectedly has a usable user config directory")
+	}
+
+	_, err := runCLI(t, "auth", "login", "https://pve.example:8006",
+		"--token-id", "svc@pve!cli", "--token-secret", "inline-fallback",
+		"--fingerprint", "sha256:AB", "--profile", "explicit")
+	if err != nil {
+		t.Fatalf("auth login with explicit config and unavailable user config dir: %v", err)
+	}
+	f, err := config.Load(cfg)
+	if err != nil {
+		t.Fatalf("load explicit config: %v", err)
+	}
+	if got := f.Profiles["explicit"].Auth.Secret; got != "inline-fallback" {
+		t.Errorf("inline fallback secret = %q, want inline-fallback", got)
 	}
 }

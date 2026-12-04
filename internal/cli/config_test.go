@@ -7,7 +7,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/zalando/go-keyring"
 
@@ -459,7 +461,7 @@ func TestAuthLoginGeneratedCredentialsAreIsolatedFromLegacyNamespace(t *testing.
 	}
 }
 
-func TestAuthLoginReclaimsUnreferencedKeyringGeneration(t *testing.T) {
+func TestAuthLoginSkipsExistingOrphanedKeyringGeneration(t *testing.T) {
 	keyring.MockInit()
 	path := withTempConfig(t)
 	if err := keyring.Set(keyringCredentialService, "lab:1", "abandoned-credential"); err != nil {
@@ -475,11 +477,77 @@ func TestAuthLoginReclaimsUnreferencedKeyringGeneration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := f.Profiles["lab"].Auth.SecretRef; got != "keyring://pve-cli.credentials/lab:1" {
-		t.Fatalf("secret_ref = %q, want keyring://pve-cli.credentials/lab:1", got)
+	if got := f.Profiles["lab"].Auth.SecretRef; got != "keyring://pve-cli.credentials/lab:2" {
+		t.Fatalf("secret_ref = %q, want keyring://pve-cli.credentials/lab:2", got)
 	}
-	if got, err := keyring.Get(keyringCredentialService, "lab:1"); err != nil || got != "new-credential" {
-		t.Errorf("reclaimed keyring entry = %q, %v; want new-credential", got, err)
+	if got, err := keyring.Get(keyringCredentialService, "lab:1"); err != nil || got != "abandoned-credential" {
+		t.Errorf("orphaned keyring entry = %q, %v; want abandoned-credential unchanged", got, err)
+	}
+	if got, err := keyring.Get(keyringCredentialService, "lab:2"); err != nil || got != "new-credential" {
+		t.Errorf("new keyring entry = %q, %v; want new-credential", got, err)
+	}
+}
+
+func TestAuthLoginDoesNotOverwriteCredentialReferencedByAnotherConfig(t *testing.T) {
+	keyring.MockInit()
+	root := t.TempDir()
+	configA := filepath.Join(root, "config-a.yaml")
+	configB := filepath.Join(root, "config-b.yaml")
+	const committedRef = "keyring://pve-cli.credentials/lab:1"
+	if err := config.Save(configA, &config.File{Profiles: map[string]config.Profile{
+		"lab": {Provider: "pve", Server: "https://pve-a.example:8006", Auth: config.AuthConfig{SecretRef: committedRef}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := keyring.Set(keyringCredentialService, "lab:1", "config-a-secret"); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PVE_CLI_CONFIG", configB)
+
+	if _, err := runCLI(t, "auth", "login", "https://pve-b.example:8006",
+		"--token-id", "svc@pve!cli", "--token-secret", "config-b-secret",
+		"--fingerprint", "sha256:AB", "--profile", "lab"); err != nil {
+		t.Fatalf("auth login into config B: %v", err)
+	}
+
+	fA, err := config.Load(configA)
+	if err != nil {
+		t.Fatalf("load config A: %v", err)
+	}
+	if got := fA.Profiles["lab"].Auth.SecretRef; got != committedRef {
+		t.Errorf("config A secret_ref changed to %q, want %q", got, committedRef)
+	}
+	fB, err := config.Load(configB)
+	if err != nil {
+		t.Fatalf("load config B: %v", err)
+	}
+	if got, want := fB.Profiles["lab"].Auth.SecretRef, "keyring://pve-cli.credentials/lab:2"; got != want {
+		t.Fatalf("config B secret_ref = %q, want %q", got, want)
+	}
+	if got, err := keyring.Get(keyringCredentialService, "lab:1"); err != nil || got != "config-a-secret" {
+		t.Errorf("config A keyring account = %q, %v; want original secret intact", got, err)
+	}
+	if got, err := keyring.Get(keyringCredentialService, "lab:2"); err != nil || got != "config-b-secret" {
+		t.Errorf("config B keyring account = %q, %v; want config-b-secret", got, err)
+	}
+}
+
+func TestAuthLoginFallsBackInlineWhenCandidateCheckFails(t *testing.T) {
+	keyring.MockInitWithError(os.ErrPermission)
+	t.Cleanup(keyring.MockInit)
+	path := withTempConfig(t)
+	if _, err := runCLI(t, "auth", "login", "https://pve.example:8006",
+		"--token-id", "svc@pve!cli", "--token-secret", "inline-secret",
+		"--fingerprint", "sha256:AB", "--profile", "lab"); err != nil {
+		t.Fatalf("auth login with unreadable keyring: %v", err)
+	}
+	f, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth := f.Profiles["lab"].Auth
+	if auth.Secret != "inline-secret" || auth.SecretRef != "" {
+		t.Errorf("auth after unreadable candidate check = %+v, want safe inline-secret fallback", auth)
 	}
 }
 
@@ -653,6 +721,130 @@ func TestConfigHeaderCommandsPersistAndSelectProfile(t *testing.T) {
 	}
 	if got := f.Profiles["corp-profile"].HeadersServer; got != "" {
 		t.Errorf("headers_server after removing last header = %q, want empty", got)
+	}
+}
+
+func TestConfigHeaderEditsSerializeWithLoginCommit(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		args       []string
+		wantAdded  bool
+		wantRemove bool
+	}{
+		{name: "set", args: []string{"config", "header", "set", "X-Added: added"}, wantAdded: true},
+		{name: "remove", args: []string{"config", "header", "remove", "X-Remove"}, wantRemove: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			keyring.MockInit()
+			path := withTempConfig(t)
+			t.Setenv("PVE_CLI_PROFILE", "")
+			t.Setenv("PVE_CLI_CONTEXT", "")
+			if err := config.Save(path, &config.File{
+				CurrentContext: "home",
+				Contexts:       map[string]config.Context{"home": {Profile: "home"}},
+				Profiles: map[string]config.Profile{
+					"home": {
+						Provider: "pve", Server: "https://pve.example:8006",
+						Headers:       config.Headers{"X-Keep": "keep", "X-Remove": "remove"},
+						HeadersServer: "https://pve.example:8006",
+					},
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			loginAtSave := make(chan struct{})
+			finishLoginSave := make(chan struct{})
+			var releaseLoginSave sync.Once
+			releaseLogin := func() { releaseLoginSave.Do(func() { close(finishLoginSave) }) }
+			loginResult := make(chan error, 1)
+			loginDone := make(chan struct{})
+			loginJoined := false
+			go func() {
+				defer close(loginDone)
+				loginResult <- commitLoginProfileWithSave(
+					path, "home", "login-secret", config.AuthConfig{Type: "token", TokenID: "svc@pve!cli"},
+					func(f *config.File, auth config.AuthConfig) {
+						profile := f.Profiles["home"]
+						profile.Auth = auth
+						f.Profiles["home"] = profile
+					},
+					func(path string, f *config.File) error {
+						close(loginAtSave)
+						<-finishLoginSave
+						return config.Save(path, f)
+					},
+				)
+			}()
+			t.Cleanup(func() {
+				releaseLogin()
+				if loginJoined {
+					return
+				}
+				select {
+				case <-loginDone:
+					loginJoined = true
+				case <-time.After(5 * time.Second):
+					t.Error("login commit did not finish after releasing its config save")
+				}
+			})
+
+			select {
+			case <-loginAtSave:
+			case <-loginDone:
+				loginJoined = true
+				t.Fatalf("login commit returned before its save callback: %v", <-loginResult)
+			case <-time.After(5 * time.Second):
+				t.Fatal("login commit did not reach its save callback")
+			}
+
+			headerResult := make(chan error, 1)
+			headerDone := make(chan struct{})
+			headerStarted := make(chan struct{})
+			go func() {
+				defer close(headerDone)
+				close(headerStarted)
+				_, err := runCLI(t, tc.args...)
+				headerResult <- err
+			}()
+			<-headerStarted
+			select {
+			case <-headerDone:
+				editErr := <-headerResult
+				releaseLogin()
+				t.Fatalf("header %s completed while login held the transaction lock: %v", tc.name, editErr)
+			case <-time.After(250 * time.Millisecond):
+			}
+			releaseLogin()
+
+			if err := <-loginResult; err != nil {
+				t.Fatalf("login commit: %v", err)
+			}
+			<-loginDone
+			loginJoined = true
+			if err := <-headerResult; err != nil {
+				t.Fatalf("header %s: %v", tc.name, err)
+			}
+			<-headerDone
+
+			f, err := config.Load(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			profile := f.Profiles["home"]
+			if got, want := profile.Auth.SecretRef, "keyring://pve-cli.credentials/home:1"; got != want {
+				t.Errorf("login secret_ref after header %s = %q, want %q", tc.name, got, want)
+			}
+			if got, ok := profile.Headers["X-Keep"]; !ok || got != "keep" {
+				t.Errorf("login/header transaction lost retained header: %#v", profile.Headers)
+			}
+			if got, ok := profile.Headers["X-Added"]; ok != tc.wantAdded || (ok && got != "added") {
+				t.Errorf("set result header = %q, present %t; want present %t", got, ok, tc.wantAdded)
+			}
+			if _, ok := profile.Headers["X-Remove"]; ok == tc.wantRemove {
+				t.Errorf("remove result header present %t, want %t", ok, !tc.wantRemove)
+			}
+		})
 	}
 }
 

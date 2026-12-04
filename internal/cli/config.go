@@ -155,30 +155,32 @@ func newConfigHeaderCmd(a *app) *cobra.Command {
 		Short: "Set a custom header on the selected profile",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(_ *cobra.Command, args []string) error {
-			f, profileName, profile, err := selectedHeaderProfile(a)
-			if err != nil {
-				return err
-			}
-			if len(profile.Headers) > 0 && !config.HeadersMatch(profile, profile.Provider, profile.Server) && !rebindHeaders {
-				return fmt.Errorf("profile %q headers are bound to a different endpoint; remove them with pc config header remove or pass --rebind to replace them", profileName)
-			}
-			name, value, err := config.ParseHeaderLine(args[0], "pc config header set")
-			if err != nil {
-				return err
-			}
-			retainedHeaders := profile.Headers
-			if rebindHeaders {
-				retainedHeaders = nil
-			}
-			headers, err := config.NormalizeHeaders(retainedHeaders, fmt.Sprintf("profile %q headers", profileName))
-			if err != nil {
-				return err
-			}
-			headers[name] = value
-			profile.Headers = headers
-			profile.HeadersServer = normalizedHeaderEndpoint(profile.Provider, profile.Server)
-			f.Profiles[profileName] = profile
-			return config.Save(config.DefaultPath(), f)
+			return withLoginCredentialLock(func() error {
+				f, profileName, profile, err := selectedHeaderProfile(a)
+				if err != nil {
+					return err
+				}
+				if len(profile.Headers) > 0 && !config.HeadersMatch(profile, profile.Provider, profile.Server) && !rebindHeaders {
+					return fmt.Errorf("profile %q headers are bound to a different endpoint; remove them with pc config header remove or pass --rebind to replace them", profileName)
+				}
+				name, value, err := config.ParseHeaderLine(args[0], "pc config header set")
+				if err != nil {
+					return err
+				}
+				retainedHeaders := profile.Headers
+				if rebindHeaders {
+					retainedHeaders = nil
+				}
+				headers, err := config.NormalizeHeaders(retainedHeaders, fmt.Sprintf("profile %q headers", profileName))
+				if err != nil {
+					return err
+				}
+				headers[name] = value
+				profile.Headers = headers
+				profile.HeadersServer = normalizedHeaderEndpoint(profile.Provider, profile.Server)
+				f.Profiles[profileName] = profile
+				return config.Save(config.DefaultPath(), f)
+			})
 		},
 	}
 	setCmd.Flags().BoolVar(&rebindHeaders, "rebind", false, "replace retained headers and bind the new header to this endpoint")
@@ -190,29 +192,31 @@ func newConfigHeaderCmd(a *app) *cobra.Command {
 			Short: "Remove a custom header (idempotent if absent)",
 			Args:  cobra.ExactArgs(1),
 			RunE: func(_ *cobra.Command, args []string) error {
-				f, profileName, profile, err := selectedHeaderProfile(a)
-				if err != nil {
-					return err
-				}
-				removeName := args[0]
-				canonical, canonicalErr := config.CanonicalHeaderName(removeName, "pc config header remove")
-				for existing := range profile.Headers {
-					if strings.EqualFold(existing, removeName) {
-						delete(profile.Headers, existing)
-						continue
+				return withLoginCredentialLock(func() error {
+					f, profileName, profile, err := selectedHeaderProfile(a)
+					if err != nil {
+						return err
 					}
-					if canonicalErr == nil {
-						existingCanonical, err := config.CanonicalHeaderName(existing, fmt.Sprintf("profile %q headers", profileName))
-						if err == nil && existingCanonical == canonical {
+					removeName := args[0]
+					canonical, canonicalErr := config.CanonicalHeaderName(removeName, "pc config header remove")
+					for existing := range profile.Headers {
+						if strings.EqualFold(existing, removeName) {
 							delete(profile.Headers, existing)
+							continue
+						}
+						if canonicalErr == nil {
+							existingCanonical, err := config.CanonicalHeaderName(existing, fmt.Sprintf("profile %q headers", profileName))
+							if err == nil && existingCanonical == canonical {
+								delete(profile.Headers, existing)
+							}
 						}
 					}
-				}
-				if len(profile.Headers) == 0 {
-					profile.HeadersServer = ""
-				}
-				f.Profiles[profileName] = profile
-				return config.Save(config.DefaultPath(), f)
+					if len(profile.Headers) == 0 {
+						profile.HeadersServer = ""
+					}
+					f.Profiles[profileName] = profile
+					return config.Save(config.DefaultPath(), f)
+				})
 			},
 		},
 	)
@@ -263,8 +267,12 @@ func newConfigSetCmd() *cobra.Command {
 		Example: "  pc config set current_context home\n  pc config set profiles.home.server https://pve1:8006",
 		Args:    cobra.ExactArgs(2),
 		RunE: func(_ *cobra.Command, args []string) error {
-			clearedHeaders, err := config.SetValue(config.DefaultPath(), args[0], args[1])
-			if err != nil {
+			var clearedHeaders bool
+			if err := withLoginCredentialLock(func() error {
+				var err error
+				clearedHeaders, err = config.SetValue(config.DefaultPath(), args[0], args[1])
+				return err
+			}); err != nil {
 				return err
 			}
 			if clearedHeaders {
@@ -283,24 +291,26 @@ func newConfigInitCmd() *cobra.Command {
 		Short: "Write a starter config file",
 		Args:  cobra.NoArgs,
 		RunE: func(*cobra.Command, []string) error {
-			path := config.DefaultPath()
-			if _, err := os.Stat(path); err == nil && !force {
-				return fmt.Errorf("config already exists at %s (use --force to overwrite)", path)
-			}
-			f := &config.File{
-				CurrentContext: "default",
-				Contexts:       map[string]config.Context{"default": {Profile: "default"}},
-				Profiles: map[string]config.Profile{"default": {
-					Provider: "pve",
-					Server:   "https://CHANGE-ME:8006",
-					Auth:     config.AuthConfig{Type: "token", TokenID: "user@pam!name", SecretRef: "keyring://pve-cli.credentials/default:1"},
-				}},
-			}
-			if err := config.Save(path, f); err != nil {
-				return err
-			}
-			fmt.Fprintf(os.Stdout, "wrote %s — edit it or use `pc auth login`\n", path)
-			return nil
+			return withLoginCredentialLock(func() error {
+				path := config.DefaultPath()
+				if _, err := os.Stat(path); err == nil && !force {
+					return fmt.Errorf("config already exists at %s (use --force to overwrite)", path)
+				}
+				f := &config.File{
+					CurrentContext: "default",
+					Contexts:       map[string]config.Context{"default": {Profile: "default"}},
+					Profiles: map[string]config.Profile{"default": {
+						Provider: "pve",
+						Server:   "https://CHANGE-ME:8006",
+						Auth:     config.AuthConfig{Type: "token", TokenID: "user@pam!name", SecretRef: "keyring://pve-cli.credentials/default:1"},
+					}},
+				}
+				if err := config.Save(path, f); err != nil {
+					return err
+				}
+				fmt.Fprintf(os.Stdout, "wrote %s — edit it or use `pc auth login`\n", path)
+				return nil
+			})
 		},
 	}
 	cmd.Flags().BoolVar(&force, "force", false, "overwrite an existing config")
@@ -341,15 +351,17 @@ func newContextCmd(a *app) *cobra.Command {
 		&cobra.Command{
 			Use: "use <name>", Short: "Set the current context", Args: cobra.ExactArgs(1),
 			RunE: func(_ *cobra.Command, args []string) error {
-				f, err := config.Load(config.DefaultPath())
-				if err != nil {
+				return withLoginCredentialLock(func() error {
+					f, err := config.Load(config.DefaultPath())
+					if err != nil {
+						return err
+					}
+					if _, ok := f.Contexts[args[0]]; !ok {
+						return fmt.Errorf("context %q not found", args[0])
+					}
+					_, err = config.SetValue(config.DefaultPath(), "current_context", args[0])
 					return err
-				}
-				if _, ok := f.Contexts[args[0]]; !ok {
-					return fmt.Errorf("context %q not found", args[0])
-				}
-				_, err = config.SetValue(config.DefaultPath(), "current_context", args[0])
-				return err
+				})
 			},
 		},
 	)
@@ -732,6 +744,23 @@ func nextLoginKeyringAccount(f *config.File, profile, keyringFloor string) strin
 			return account
 		}
 		nextGeneration.Add(nextGeneration, one)
+	}
+}
+
+// nextUnusedLoginKeyringAccount never reuses an account that already exists in
+// the shared keyring. A different config file may reference it, or it may be an
+// orphan left by an interrupted login whose generation marker was not saved.
+func nextUnusedLoginKeyringAccount(f *config.File, profile, keyringFloor string) (string, error) {
+	for {
+		account := nextLoginKeyringAccount(f, profile, keyringFloor)
+		_, err := keyring.Get(keyringCredentialService, account)
+		if errors.Is(err, keyring.ErrNotFound) {
+			return account, nil
+		}
+		if err != nil {
+			return "", fmt.Errorf("check candidate credential account %q: %w", account, err)
+		}
+		keyringFloor = strings.TrimPrefix(account, profile+":")
 	}
 }
 

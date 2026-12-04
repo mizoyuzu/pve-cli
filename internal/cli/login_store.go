@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/user"
 	"path/filepath"
 	"strings"
 
@@ -45,14 +46,19 @@ func commitLoginProfileWithSave(
 		// Read both config references and the shared keyring high-water mark only
 		// after acquiring the lock. This keeps independent config files from
 		// allocating the same deterministic account concurrently.
-		stagedAccount := nextLoginKeyringAccount(f, profile, readLoginKeyringGeneration(profile))
+		stagedAccount, accountErr := nextUnusedLoginKeyringAccount(f, profile, readLoginKeyringGeneration(profile))
 		credentialStoredInKeyring := false
-		if err := keyring.Set(keyringCredentialService, stagedAccount, credential); err != nil {
-			fmt.Fprintf(os.Stderr, "[pc] keyring unavailable (%v); storing credential in config file\n", err)
+		if accountErr != nil {
+			fmt.Fprintf(stderrWriter(), "[pc] keyring unavailable (%v); storing credential in config file\n", accountErr)
 			auth.Secret = credential
 		} else {
-			credentialStoredInKeyring = true
-			auth.SecretRef = fmt.Sprintf("keyring://%s/%s", keyringCredentialService, stagedAccount)
+			if err := keyring.Set(keyringCredentialService, stagedAccount, credential); err != nil {
+				fmt.Fprintf(stderrWriter(), "[pc] keyring unavailable (%v); storing credential in config file\n", err)
+				auth.Secret = credential
+			} else {
+				credentialStoredInKeyring = true
+				auth.SecretRef = fmt.Sprintf("keyring://%s/%s", keyringCredentialService, stagedAccount)
+			}
 		}
 
 		update(f, auth)
@@ -100,13 +106,29 @@ func withLoginCredentialLock(fn func() error) (retErr error) {
 }
 
 func loginCredentialLockPath() (string, error) {
-	configDir, err := os.UserConfigDir()
-	if err != nil {
-		return "", fmt.Errorf("locate user config directory for login lock: %w", err)
+	current, currentErr := user.Current()
+	home := ""
+	if currentErr == nil && filepath.IsAbs(current.HomeDir) {
+		home = current.HomeDir
 	}
-	lockDir := filepath.Join(configDir, "pve-cli")
+	if home == "" {
+		fallback, fallbackErr := os.UserHomeDir()
+		if fallbackErr == nil && filepath.IsAbs(fallback) {
+			home = fallback
+		} else if currentErr != nil && fallbackErr != nil {
+			return "", fmt.Errorf("locate OS user home for login lock: %w", errors.Join(currentErr, fallbackErr))
+		} else {
+			return "", fmt.Errorf("locate absolute OS user home for login lock")
+		}
+	}
+	// Use the OS account's home rather than UserConfigDir: XDG_CONFIG_HOME and
+	// PVE_CLI_CONFIG may vary between processes that still share one keyring.
+	lockDir := filepath.Join(home, ".pve-cli")
 	if err := os.MkdirAll(lockDir, 0o700); err != nil {
 		return "", fmt.Errorf("create login lock directory: %w", err)
+	}
+	if err := os.Chmod(lockDir, 0o700); err != nil {
+		return "", fmt.Errorf("secure login lock directory: %w", err)
 	}
 	return filepath.Join(lockDir, "auth-login.lock"), nil
 }

@@ -167,15 +167,17 @@ service continues to hold cached TFA tickets. The committed generation
 high-water mark is tracked in a third OS keyring metadata service
 (`pve-cli.generation`, account `generation:<profile>`), so restoring an older
 config cannot cause a committed generation to be reused and metadata cannot
-overwrite a credential account. Accounts referenced by any profile in the
-generated-credential service are also skipped. If a login is interrupted after
-writing the credential but before saving the config, the high-water mark is
-unchanged and the next login reuses that same unreferenced generation to reclaim
-the abandoned entry. Previously committed entries are left in place; failed
-config saves remove only the newly staged entry. Login commits use a per-user OS
-advisory lock shared across config paths, held through keyring writes, config
-saves, rollback, and the high-water update, so concurrent `pc` processes cannot
-overwrite or delete one another's staged credential.
+overwrite a credential account. Before writing a candidate, login also checks
+that it is absent from the credential keyring; existing accounts are skipped,
+including accounts referenced by another config file and orphaned entries. If a
+login is interrupted after writing the credential but before saving the config,
+that generation may remain orphaned and later logins skip it rather than
+overwriting it. Failed config saves remove only the newly staged account.
+Login commits and config read-modify-write commands use a per-user OS advisory
+lock in the OS user's home directory at `.pve-cli/auth-login.lock`, independent
+of XDG and config-file paths, held through keyring writes, config saves,
+rollback, and the high-water update, so concurrent `pc` processes cannot
+overwrite or delete one another's staged credential or config edits.
 
 ### API token (recommended)
 
