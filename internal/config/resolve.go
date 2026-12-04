@@ -222,7 +222,7 @@ func Resolve(f *File, ov Overrides) (*Settings, error) {
 		if HeadersMatch(sel.prof, s.Provider, s.Server) {
 			profileHeaders = sel.prof.Headers
 		} else {
-			warnProfileHeadersSkipped(ov.Warn, profName, headersEndpoint(sel.prof), s.Server)
+			WarnProfileHeadersSkipped(ov.Warn, profName, headersEndpoint(sel.prof), s.Server)
 		}
 	}
 	s.Headers, err = ResolveHeaders(profileHeaders, profName, ov.Headers)
@@ -373,7 +373,10 @@ func canonicalizeEscapedPath(path string) string {
 	return string(canonical)
 }
 
-func warnProfileHeadersSkipped(w io.Writer, profile, headersServer, effectiveServer string) {
+// WarnProfileHeadersSkipped reports that saved profile headers were skipped
+// because their bound endpoint differs from the effective server. Endpoint
+// values are sanitized before they are written.
+func WarnProfileHeadersSkipped(w io.Writer, profile, headersServer, effectiveServer string) {
 	if w == nil {
 		w = os.Stderr
 	}
@@ -386,6 +389,12 @@ func warnProfileHeadersSkipped(w io.Writer, profile, headersServer, effectiveSer
 // that doesn't parse as an absolute URL with a host.
 func WithDefaultPort(provider, server string) string {
 	if provider != "pbs" || server == "" {
+		return server
+	}
+	// Preserve raw query/fragment delimiters for validation by callers. Parsing
+	// and reserializing can erase an empty fragment (`.../#`) or query (`...?`).
+	// Escaped path characters such as `%23` do not contain a raw delimiter.
+	if strings.ContainsAny(server, "?#") {
 		return server
 	}
 	u, err := url.Parse(server)

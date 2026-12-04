@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -70,9 +71,9 @@ func TestWarnProfileHeadersSkippedSanitizesEndpoints(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := captureStderr(t, func() {
-				warnProfileHeadersSkipped("lab", tc.headerURL, tc.targetURL)
-			})
+			var warning bytes.Buffer
+			config.WarnProfileHeadersSkipped(&warning, "lab", tc.headerURL, tc.targetURL)
+			got := warning.String()
 			for _, want := range tc.want {
 				if !strings.Contains(got, want) {
 					t.Errorf("warning %q does not contain %q", got, want)
@@ -84,6 +85,54 @@ func TestWarnProfileHeadersSkippedSanitizesEndpoints(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestAuthLoginAndResolveShareSkippedHeaderWarning(t *testing.T) {
+	keyring.MockInit()
+	path := withTempConfig(t)
+	t.Setenv("PVE_CLI_PROFILE", "")
+	t.Setenv("PVE_CLI_CONTEXT", "")
+	t.Setenv("PVE_CLI_SERVER", "")
+	t.Setenv("PVE_CLI_HEADERS", "")
+	t.Setenv("PC_TEST_LOGIN_SECRET", "test-login-secret")
+
+	const (
+		oldEndpoint = "https://old.example/saved/path?token=private-route-secret"
+		target      = "https://new.example/api/path"
+	)
+	f := &config.File{Profiles: map[string]config.Profile{
+		"lab": {
+			Provider: "pve", Server: "https://old.example/saved/path",
+			HeadersServer: oldEndpoint,
+			Headers:       config.Headers{"X-Route": "old-route"},
+		},
+	}}
+	if err := config.Save(path, f); err != nil {
+		t.Fatal(err)
+	}
+
+	var resolveWarning bytes.Buffer
+	if _, err := config.Resolve(f, config.Overrides{Profile: "lab", Server: target, Warn: &resolveWarning}); err != nil {
+		t.Fatal(err)
+	}
+
+	var loginErr error
+	loginWarning := captureStderr(t, func() {
+		_, loginErr = runCLI(t, "auth", "login", target,
+			"--token-id", "svc@pve!cli", "--token-secret-ref", "env:PC_TEST_LOGIN_SECRET",
+			"--profile", "lab", "--fingerprint", "sha256:AB")
+	})
+	if loginErr != nil {
+		t.Fatalf("auth login: %v", loginErr)
+	}
+	if loginWarning != resolveWarning.String() {
+		t.Errorf("auth login warning %q differs from Resolve warning %q", loginWarning, resolveWarning.String())
+	}
+	for _, secret := range []string{"private-route-secret", "token=", "target server"} {
+		if strings.Contains(loginWarning, secret) {
+			t.Errorf("auth login warning leaked or diverged on %q: %s", secret, loginWarning)
+		}
 	}
 }
 

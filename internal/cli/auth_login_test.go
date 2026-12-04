@@ -1,11 +1,16 @@
 package cli
 
 import (
+	"errors"
+	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/ciroiriarte/pve-cli/internal/config"
+	"github.com/gofrs/flock"
 	"github.com/zalando/go-keyring"
 )
 
@@ -70,5 +75,231 @@ func TestAuthLoginRequiresExactlyOneMethod(t *testing.T) {
 	_, err := runCLI(t, "auth", "login", "https://pve.example:8006")
 	if err == nil || !strings.Contains(err.Error(), "exactly one") {
 		t.Fatalf("expected 'exactly one' error with no method, got %v", err)
+	}
+}
+
+func TestAuthLoginRejectsRawQueryAndFragmentBeforeSideEffects(t *testing.T) {
+	noTTY(t)
+	originalProbe := probeServerCert
+	var probes atomic.Int32
+	probeServerCert = func(string, time.Duration) (string, bool, error) {
+		probes.Add(1)
+		return "", false, nil
+	}
+	t.Cleanup(func() { probeServerCert = originalProbe })
+
+	for _, tc := range []struct {
+		name   string
+		server string
+		ticket bool
+		secret string
+	}{
+		{name: "token query", server: "https://backup.example/?token=query-secret", secret: "query-secret"},
+		{name: "ticket empty fragment", server: "https://backup.example/#", ticket: true},
+		{name: "ticket fragment", server: "https://backup.example/#route=fragment-secret", ticket: true, secret: "fragment-secret"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			keyring.MockInit()
+			path := withTempConfig(t)
+			var args []string
+			if tc.ticket {
+				args = []string{"--user", "root@pam", "--password", "test-password"}
+			} else {
+				args = []string{"--token-id", "svc@pbs!cli", "--token-secret", "test-token"}
+			}
+			args = append(args, "--provider", "pbs", "--profile", "blocked")
+			_, err := runCLI(t, append([]string{"auth", "login", tc.server}, args...)...)
+			const wantErr = "auth login: server URL must not include a query or fragment"
+			if err == nil || err.Error() != wantErr {
+				t.Fatalf("auth login error = %v, want %q", err, wantErr)
+			}
+			if tc.secret != "" && strings.Contains(err.Error(), tc.secret) {
+				t.Errorf("auth login error exposed URL value %q: %v", tc.secret, err)
+			}
+			if got := probes.Load(); got != 0 {
+				t.Errorf("certificate probe ran %d time(s) before URL rejection", got)
+			}
+			if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
+				t.Errorf("invalid login wrote config file (stat error %v)", statErr)
+			}
+			if _, getErr := keyring.Get(keyringCredentialService, "blocked:1"); getErr == nil {
+				t.Error("invalid login saved a keyring credential")
+			}
+		})
+	}
+}
+
+func TestAuthLoginAcceptsEscapedFragmentPathForPBS(t *testing.T) {
+	keyring.MockInit()
+	path := withTempConfig(t)
+	_, err := runCLI(t, "auth", "login", "https://backup.example/api/%23archive",
+		"--provider", "pbs", "--token-id", "svc@pbs!cli", "--token-secret", "backup-secret",
+		"--profile", "backup", "--fingerprint", "sha256:AB")
+	if err != nil {
+		t.Fatalf("auth login with escaped path: %v", err)
+	}
+	f, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := f.Profiles["backup"].Server, "https://backup.example:8007/api/%23archive"; got != want {
+		t.Errorf("saved PBS server = %q, want %q", got, want)
+	}
+}
+
+func TestAuthLoginConcurrentTransactionsCommitDistinctCredentials(t *testing.T) {
+	keyring.MockInit()
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	root := t.TempDir()
+	type transaction struct {
+		path, server, secret string
+	}
+	transactions := []transaction{
+		{path: filepath.Join(root, "first", "config.yaml"), server: "https://first.example", secret: "first-secret"},
+		{path: filepath.Join(root, "second", "config.yaml"), server: "https://second.example", secret: "second-secret"},
+	}
+	start := make(chan struct{})
+	type result struct {
+		transaction transaction
+		err         error
+	}
+	results := make(chan result, len(transactions))
+	for _, tx := range transactions {
+		tx := tx
+		go func() {
+			<-start
+			err := commitLoginProfile(tx.path, "lab", tx.secret,
+				config.AuthConfig{Type: "token", TokenID: "svc@pve!cli"},
+				func(f *config.File, auth config.AuthConfig) {
+					f.Profiles["lab"] = config.Profile{Provider: "pve", Server: tx.server, Auth: auth}
+					f.Contexts["lab"] = config.Context{Profile: "lab"}
+					f.CurrentContext = "lab"
+				},
+			)
+			results <- result{transaction: tx, err: err}
+		}()
+	}
+	close(start)
+
+	seenRefs := map[string]bool{}
+	for range transactions {
+		result := <-results
+		if result.err != nil {
+			t.Fatalf("commit %s: %v", result.transaction.path, result.err)
+		}
+		f, err := config.Load(result.transaction.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ref := f.Profiles["lab"].Auth.SecretRef
+		if seenRefs[ref] {
+			t.Errorf("concurrent logins shared generated keyring ref %q", ref)
+		}
+		seenRefs[ref] = true
+		secret, err := config.ResolveSecretRef(ref)
+		if err != nil || secret != result.transaction.secret {
+			t.Errorf("%s ref %q resolves to %q, %v; want %q", result.transaction.path, ref, secret, err, result.transaction.secret)
+		}
+	}
+	if len(seenRefs) != 2 {
+		t.Errorf("committed %d distinct refs, want 2: %#v", len(seenRefs), seenRefs)
+	}
+	for _, generation := range []string{"lab:1", "lab:2"} {
+		ref := "keyring://pve-cli.credentials/" + generation
+		if !seenRefs[ref] {
+			t.Errorf("concurrent commits did not preserve generation ref %q: %#v", ref, seenRefs)
+		}
+	}
+	if got, err := keyring.Get(keyringGenerationService, "generation:lab"); err != nil || got != "2" {
+		t.Errorf("committed generation high-water = %q, %v; want 2", got, err)
+	}
+}
+
+func TestAuthLoginGeneratedCredentialTransactionsSerializeAcrossConfigs(t *testing.T) {
+	keyring.MockInit()
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	root := t.TempDir()
+	failedPath := filepath.Join(root, "failed", "config.yaml")
+	winnerPath := filepath.Join(root, "winner", "config.yaml")
+
+	lockPath, err := loginCredentialLockPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	failedAtSave := make(chan struct{})
+	finishFailedSave := make(chan struct{})
+	failedSaveErr := errors.New("injected config save failure")
+	update := func(server string) loginProfileUpdate {
+		return func(f *config.File, auth config.AuthConfig) {
+			f.Profiles["lab"] = config.Profile{Provider: "pve", Server: server, Auth: auth}
+			f.Contexts["lab"] = config.Context{Profile: "lab"}
+			f.CurrentContext = "lab"
+		}
+	}
+
+	failedDone := make(chan error, 1)
+	go func() {
+		failedDone <- commitLoginProfileWithSave(
+			failedPath, "lab", "failed-secret", config.AuthConfig{Type: "token", TokenID: "svc@pve!cli"},
+			update("https://failed.example"),
+			func(string, *config.File) error {
+				close(failedAtSave)
+				<-finishFailedSave
+				return failedSaveErr
+			},
+		)
+	}()
+	<-failedAtSave
+
+	// A second descriptor must not acquire the lock while the first transaction
+	// has staged its account and is still able to clean it up.
+	probeLock := flock.New(lockPath)
+	acquired, err := probeLock.TryLock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if acquired {
+		_ = probeLock.Unlock()
+		t.Fatal("a second advisory lock acquired the account transaction lock")
+	}
+
+	winnerStarted := make(chan struct{})
+	winnerDone := make(chan error, 1)
+	go func() {
+		close(winnerStarted)
+		winnerDone <- commitLoginProfile(
+			winnerPath, "lab", "winner-secret", config.AuthConfig{Type: "token", TokenID: "svc@pve!cli"},
+			update("https://winner.example"),
+		)
+	}()
+	<-winnerStarted
+	close(finishFailedSave)
+
+	if err := <-failedDone; !errors.Is(err, failedSaveErr) {
+		t.Fatalf("failed transaction error = %v, want injected save error", err)
+	}
+	if err := <-winnerDone; err != nil {
+		t.Fatalf("winner transaction: %v", err)
+	}
+	f, err := config.Load(winnerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const winnerRef = "keyring://pve-cli.credentials/lab:1"
+	if got := f.Profiles["lab"].Auth.SecretRef; got != winnerRef {
+		t.Fatalf("winner secret_ref = %q, want %q", got, winnerRef)
+	}
+	secret, err := config.ResolveSecretRef(winnerRef)
+	if err != nil || secret != "winner-secret" {
+		t.Errorf("winner ref resolves to %q, %v; want winner-secret", secret, err)
+	}
+	if got, err := keyring.Get(keyringCredentialService, "lab:1"); err != nil || got != "winner-secret" {
+		t.Errorf("winner keyring account = %q, %v; want winner-secret", got, err)
+	}
+	if got, err := keyring.Get(keyringGenerationService, "generation:lab"); err != nil || got != "1" {
+		t.Errorf("failed transaction advanced committed generation to %q, %v; want 1", got, err)
+	}
+	if _, err := os.Stat(failedPath); !os.IsNotExist(err) {
+		t.Errorf("failed config unexpectedly exists (stat error %v)", err)
 	}
 }

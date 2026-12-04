@@ -3,6 +3,7 @@ package cli
 import (
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -275,13 +276,21 @@ func TestAuthLoginProviderOverrideVerifiesWithoutDifferentProviderHeaders(t *tes
 	noTTY(t)
 	t.Setenv("PVE_CLI_HEADERS", "")
 	ts := newTOTPServer(t)
+	actualURL, err := url.Parse(ts.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if actualURL.Port() == config.PBSDefaultPort {
+		t.Fatalf("fixture port unexpectedly equals PBS default port %s", config.PBSDefaultPort)
+	}
+	savedPBSURL := actualURL.Scheme + "://" + actualURL.Hostname()
 	path := config.DefaultPath()
 	if err := config.Save(path, &config.File{
 		CurrentContext: "tfa",
 		Contexts:       map[string]config.Context{"tfa": {Profile: "tfa"}},
 		Profiles: map[string]config.Profile{
 			"tfa": {
-				Provider: "pbs", Server: "https://same.example",
+				Provider: "pbs", Server: savedPBSURL,
 				Auth:    config.AuthConfig{Type: "ticket", User: totpUser},
 				Headers: config.Headers{"X-Login-Route": "pbs-gateway"},
 			},
@@ -290,17 +299,20 @@ func TestAuthLoginProviderOverrideVerifiesWithoutDifferentProviderHeaders(t *tes
 		t.Fatal(err)
 	}
 
-	var err error
+	var loginErr error
 	stderr := captureStderr(t, func() {
-		_, err = runCLI(t, "auth", "login", ts.URL, "--provider", "pve",
+		_, loginErr = runCLI(t, "auth", "login", ts.URL, "--provider", "pve",
 			"--user", totpUser, "--password-ref", "env:PC_TEST_TOTP_PW", "--profile", "tfa",
 			"--otp", totpCode, "--fingerprint", "sha256:"+strings.Repeat("ab", 32))
 	})
-	if err != nil {
-		t.Fatalf("verified auth login with provider override: %v", err)
+	if loginErr != nil {
+		t.Fatalf("verified auth login with provider override: %v", loginErr)
 	}
 	if !strings.Contains(stderr, "saved headers") || !strings.Contains(stderr, "were not sent") {
 		t.Errorf("expected a provider-endpoint header warning, got %q", stderr)
+	}
+	if !strings.Contains(stderr, "effective server") || !strings.Contains(stderr, ts.URL) || !strings.Contains(stderr, savedPBSURL) {
+		t.Errorf("warning did not use the shared wording/endpoints: %q", stderr)
 	}
 	if got := ts.loginLog(); got != "password,challenge" {
 		t.Fatalf("ticket login requests = %q, want password,challenge", got)

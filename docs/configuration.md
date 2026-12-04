@@ -120,6 +120,13 @@ current `pc config set` clears both saved headers and their binding when the
 effective endpoint changes. Re-run `pc config header set` afterwards to bind
 headers to the new endpoint.
 
+Older versions of `pc` that predate these fields can rewrite the entire YAML
+file during an unrelated `pc auth login`, discarding `headers` and
+`headers_server` on any profile; those versions also cannot send the routing
+headers. The current binary cannot prevent an already-running older binary from
+doing this. Do not rely on these fields to authenticate against a gateway whose
+default route is unsafe.
+
 Manage the selected profile's persisted headers with:
 
 ```bash
@@ -165,7 +172,10 @@ generated-credential service are also skipped. If a login is interrupted after
 writing the credential but before saving the config, the high-water mark is
 unchanged and the next login reuses that same unreferenced generation to reclaim
 the abandoned entry. Previously committed entries are left in place; failed
-config saves remove only the newly staged entry.
+config saves remove only the newly staged entry. Login commits use a per-user OS
+advisory lock shared across config paths, held through keyring writes, config
+saves, rollback, and the high-water update, so concurrent `pc` processes cannot
+overwrite or delete one another's staged credential.
 
 ### API token (recommended)
 

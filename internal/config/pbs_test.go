@@ -9,6 +9,12 @@ func TestWithDefaultPortPBS(t *testing.T) {
 	cases := []struct{ provider, in, want string }{
 		{"pbs", "https://pbs.example", "https://pbs.example:8007"},
 		{"pbs", "https://pbs.example/", "https://pbs.example:8007/"},
+		{"pbs", "https://pbs.example/api/path", "https://pbs.example:8007/api/path"},
+		{"pbs", "https://pbs.example?token=secret", "https://pbs.example?token=secret"},
+		{"pbs", "https://pbs.example#route", "https://pbs.example#route"},
+		{"pbs", "https://pbs.example/#", "https://pbs.example/#"},
+		{"pbs", "https://pbs.example/?", "https://pbs.example/?"},
+		{"pbs", "https://pbs.example/%23", "https://pbs.example:8007/%23"},
 		{"pbs", "https://pbs.example:443", "https://pbs.example:443"},
 		{"pbs", "https://[fd00::1]", "https://[fd00::1]:8007"},
 		{"pbs", "", ""},
@@ -20,6 +26,30 @@ func TestWithDefaultPortPBS(t *testing.T) {
 		if got := WithDefaultPort(c.provider, c.in); got != c.want {
 			t.Errorf("WithDefaultPort(%q, %q) = %q, want %q", c.provider, c.in, got, c.want)
 		}
+	}
+}
+
+func TestResolvePreservesPBSQueryAndFragmentForValidation(t *testing.T) {
+	for _, server := range []string{
+		"https://pbs.example/#",
+		"https://pbs.example/#route=secret",
+		"https://pbs.example/?token=query-secret",
+	} {
+		t.Run(server, func(t *testing.T) {
+			f := &File{Profiles: map[string]Profile{
+				"backup": {
+					Provider: "pbs", Server: server,
+					Auth: AuthConfig{Type: "token", TokenID: "svc@pbs!cli", Secret: "secret"},
+				},
+			}, CurrentContext: "backup", Contexts: map[string]Context{"backup": {Profile: "backup"}}}
+			s, err := Resolve(f, Overrides{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if s.Server != server {
+				t.Errorf("Resolve server = %q, want raw invalid URL %q preserved for validation", s.Server, server)
+			}
+		})
 	}
 }
 

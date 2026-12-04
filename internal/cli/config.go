@@ -45,6 +45,10 @@ var otpPrompter = func(user string) func() (string, error) {
 	}
 }
 
+// probeServerCert is a test seam for ensuring invalid login URLs are rejected
+// before trust-on-first-use performs any network I/O.
+var probeServerCert = transport.ProbeServerCert
+
 func newConfigCmd(a *app) *cobra.Command {
 	cmd := &cobra.Command{Use: "config", Short: "Manage pve-cli configuration"}
 	cmd.AddCommand(
@@ -480,6 +484,9 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 			default:
 				return fmt.Errorf("invalid --provider %q: want pve, pdm or pbs", provider)
 			}
+			if auth.URLHasQueryOrFragment(args[0]) {
+				return fmt.Errorf("auth login: server URL must not include a query or fragment")
+			}
 			// PBS listens on 8007; fill it in when the URL names no port so
 			// the probe, the pin and the saved profile all target the API.
 			server := config.WithDefaultPort(provider, args[0])
@@ -527,7 +534,7 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 			// an untrusted cert — offer to pin it instead of forcing --insecure or
 			// an out-of-band `openssl … -fingerprint` over SSH.
 			if fingerprint == "" && !insecure {
-				fp, trusted, perr := transport.ProbeServerCert(server, 10*time.Second)
+				fp, trusted, perr := probeServerCert(server, 10*time.Second)
 				switch {
 				case perr != nil:
 					fmt.Fprintf(os.Stderr, "[pc] could not reach %s to check its certificate (%v); saving the profile anyway\n", server, perr)
@@ -556,7 +563,7 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 				existing := f.Profiles[profile]
 				profileHeaders := existing.Headers
 				if len(profileHeaders) > 0 && !config.HeadersMatch(existing, provider, server) {
-					warnProfileHeadersSkipped(profile, profileHeadersEndpoint(existing), server)
+					config.WarnProfileHeadersSkipped(stderrWriter(), profile, profileHeadersEndpoint(existing), server)
 					profileHeaders = nil
 					warnedHeadersMismatch = true
 				}
@@ -578,82 +585,58 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 				ticketVerificationHappened = verified
 			}
 
-			// Login may spend time probing TLS or verifying a ticket. Re-read just
-			// before saving so concurrent header edits/removals are preserved rather
-			// than overwritten by the snapshot used for the verification request.
-			// Keep this reload after verification, but before replacing the live
-			// keyring credential, so a config read/parse error cannot strand the old
-			// profile with a credential that no longer matches its settings.
-			f, err = config.Load(path)
-			if err != nil {
-				return err
-			}
-			if f.Profiles == nil {
-				f.Profiles = map[string]config.Profile{}
-			}
-			if f.Contexts == nil {
-				f.Contexts = map[string]config.Context{}
-			}
-			existing := f.Profiles[profile]
-			preservedHeaders := existing.Headers
-			preservedHeadersServer := ""
-			if len(preservedHeaders) > 0 && !config.HeadersMatch(existing, provider, server) {
-				preservedHeaders = nil
-				if auth.Type != "ticket" || !warnedHeadersMismatch {
-					warnProfileHeadersSkipped(profile, profileHeadersEndpoint(existing), server)
+			// Serialize the final config/keyring transaction across pc processes,
+			// including processes using different config paths. The transaction
+			// reloads the profile after verification so concurrent header edits are
+			// preserved, then allocates, stores, saves, and commits the generation
+			// while holding the same per-user advisory lock.
+			err = commitLoginProfile(path, profile, cred, auth, func(f *config.File, savedAuth config.AuthConfig) {
+				if f.Profiles == nil {
+					f.Profiles = map[string]config.Profile{}
 				}
-			} else if len(preservedHeaders) > 0 {
-				preservedHeadersServer = existing.HeadersServer
-				if preservedHeadersServer == "" {
-					preservedHeadersServer = normalizedHeaderEndpoint(provider, server)
+				if f.Contexts == nil {
+					f.Contexts = map[string]config.Context{}
 				}
-			}
-			if ticketVerificationHappened {
-				if config.HeadersFingerprint(preservedHeaders) != ticketVerificationUsedSavedHeadersFingerprint {
-					fmt.Fprintf(stderrWriter(), "[pc] warning: the saved header route changed during login; ticket verification applied to the previous route; re-run `pc auth login` to verify the current route\n")
-				} else if ticketVerificationEffectiveHeadersFingerprint != ticketVerificationProfileHeadersFingerprint {
-					fmt.Fprintf(stderrWriter(), "[pc] warning: ticket verification used custom headers from --header/PVE_CLI_HEADERS that are not saved in the profile; later commands without those overrides will use the saved route; re-run `pc auth login` without those overrides to verify the saved route\n")
-				}
-			}
-
-			stagedKeyringAccount := nextLoginKeyringAccount(f, profile, readLoginKeyringGeneration(profile))
-			credentialStoredInKeyring := false
-			if keyringSetErr := keyring.Set(keyringCredentialService, stagedKeyringAccount, cred); keyringSetErr != nil {
-				fmt.Fprintf(os.Stderr, "[pc] keyring unavailable (%v); storing credential in config file\n", keyringSetErr)
-				auth.Secret = cred
-			} else {
-				credentialStoredInKeyring = true
-				auth.SecretRef = fmt.Sprintf("keyring://%s/%s", keyringCredentialService, stagedKeyringAccount)
-			}
-			prof := config.Profile{
-				Provider:      orElse(provider, "pve"),
-				Server:        server,
-				Auth:          auth,
-				Headers:       preservedHeaders,
-				HeadersServer: preservedHeadersServer,
-			}
-			prof.TLS.Fingerprint = fingerprint
-			if insecure {
-				verify := false
-				prof.TLS.Verify = &verify
-			}
-			f.Profiles[profile] = prof
-			f.Contexts[profile] = config.Context{Profile: profile}
-			f.CurrentContext = profile
-
-			if err := config.Save(path, f); err != nil {
-				if credentialStoredInKeyring {
-					if cleanupErr := keyring.Delete(keyringCredentialService, stagedKeyringAccount); cleanupErr != nil && !errors.Is(cleanupErr, keyring.ErrNotFound) {
-						fmt.Fprintf(os.Stderr, "[pc] warning: could not remove staged keyring credential after config save failed: %v\n", cleanupErr)
+				existing := f.Profiles[profile]
+				preservedHeaders := existing.Headers
+				preservedHeadersServer := ""
+				if len(preservedHeaders) > 0 && !config.HeadersMatch(existing, provider, server) {
+					preservedHeaders = nil
+					if auth.Type != "ticket" || !warnedHeadersMismatch {
+						config.WarnProfileHeadersSkipped(stderrWriter(), profile, profileHeadersEndpoint(existing), server)
+					}
+				} else if len(preservedHeaders) > 0 {
+					preservedHeadersServer = existing.HeadersServer
+					if preservedHeadersServer == "" {
+						preservedHeadersServer = normalizedHeaderEndpoint(provider, server)
 					}
 				}
-				return err
-			}
-			if credentialStoredInKeyring {
-				generation := strings.TrimPrefix(stagedKeyringAccount, profile+":")
-				if err := keyring.Set(keyringGenerationService, "generation:"+profile, generation); err != nil {
-					fmt.Fprintf(stderrWriter(), "[pc] warning: could not record the keyring credential generation for profile %q: %v\n", profile, err)
+				if ticketVerificationHappened {
+					if config.HeadersFingerprint(preservedHeaders) != ticketVerificationUsedSavedHeadersFingerprint {
+						fmt.Fprintf(stderrWriter(), "[pc] warning: the saved header route changed during login; ticket verification applied to the previous route; re-run `pc auth login` to verify the current route\n")
+					} else if ticketVerificationEffectiveHeadersFingerprint != ticketVerificationProfileHeadersFingerprint {
+						fmt.Fprintf(stderrWriter(), "[pc] warning: ticket verification used custom headers from --header/PVE_CLI_HEADERS that are not saved in the profile; later commands without those overrides will use the saved route; re-run `pc auth login` without those overrides to verify the saved route\n")
+					}
 				}
+
+				prof := config.Profile{
+					Provider:      orElse(provider, "pve"),
+					Server:        server,
+					Auth:          savedAuth,
+					Headers:       preservedHeaders,
+					HeadersServer: preservedHeadersServer,
+				}
+				prof.TLS.Fingerprint = fingerprint
+				if insecure {
+					verify := false
+					prof.TLS.Verify = &verify
+				}
+				f.Profiles[profile] = prof
+				f.Contexts[profile] = config.Context{Profile: profile}
+				f.CurrentContext = profile
+			})
+			if err != nil {
+				return err
 			}
 			fmt.Fprintf(os.Stdout, "saved profile %q and set it as the current context (%s)\n", profile, path)
 			// One-time onboarding nudge: the command tree is deep, so shell
@@ -684,10 +667,6 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 	cmd.Flags().StringVar(&provider, "provider", "pve", "backend provider: pve|pdm|pbs (pbs defaults the port to 8007)")
 	cmd.Flags().BoolVar(&insecure, "insecure", false, "disable TLS verification for this profile")
 	return cmd
-}
-
-func warnProfileHeadersSkipped(profile, headersServer, targetServer string) {
-	fmt.Fprintf(stderrWriter(), "[pc] warning: saved headers for profile %q were not sent because target server %q differs from the endpoint %q headers were saved for; use --header/PVE_CLI_HEADERS or re-run `pc config header set` to bind headers to this server\n", profile, config.SanitizeEndpoint(targetServer), config.SanitizeEndpoint(headersServer))
 }
 
 func normalizedHeaderEndpoint(provider, server string) string {

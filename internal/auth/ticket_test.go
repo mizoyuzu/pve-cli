@@ -87,8 +87,8 @@ func TestNewTicketRejectsQueryAndFragmentBaseURLs(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			tp, err := NewTicket(srv.URL+tc.suffix, "root@pam", "password-secret", srv.Client())
-			if err == nil {
-				err = tp.Refresh(context.Background())
+			if tp != nil {
+				t.Fatalf("NewTicket returned a provider for an invalid base URL: %#v", tp)
 			}
 			const wantErr = "ticket auth: server URL must not include a query or fragment"
 			if err == nil || err.Error() != wantErr {
