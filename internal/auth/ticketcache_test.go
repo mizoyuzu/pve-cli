@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"strconv"
 	"strings"
 	"testing"
@@ -171,14 +172,213 @@ func TestKeyringTicketCacheRejectsOnlyTheExactTicket(t *testing.T) {
 		t.Fatalf("rejection marker = %q, %v", got, err)
 	}
 
-	// A replacement occupies the same route slot but has its own marker identity.
+	// Replacing the slot clears the obsolete marker without affecting the new ticket.
 	cache.Save(CachedTicket{User: "u@pam", Ticket: "T2"})
 	if got, ok := cache.Load(); !ok || got.Ticket != "T2" {
 		t.Fatalf("saving T2 after rejecting T1 must leave T2 loadable: %+v, %t", got, ok)
 	}
+	if _, err := keyring.Get(ticketRejectionService, account); !errors.Is(err, keyring.ErrNotFound) {
+		t.Errorf("replacing the slot did not clear T1's marker: %v", err)
+	}
 	cache.Save(CachedTicket{User: "u@pam", Ticket: "T1"})
+	if got, ok := cache.Load(); !ok || got.Ticket != "T1" {
+		t.Fatalf("saving T1 as a new ticket did not clear its old marker: %+v, %t", got, ok)
+	}
+	cache.Reject("T1")
+	cache.Save(CachedTicket{User: "u@pam", Ticket: "T1"})
+	if got, ok := cache.Load(); !ok || got.Ticket != "T1" {
+		t.Fatalf("saving the same ticket did not clear its rejection marker: %+v, %t", got, ok)
+	}
+	if _, err := keyring.Get(ticketRejectionService, account); !errors.Is(err, keyring.ErrNotFound) {
+		t.Errorf("saving the same ticket did not clear its marker: %v", err)
+	}
+	cache.Reject("T1")
+	cache.Delete()
+	if _, err := keyring.Get(ticketRejectionService, account); !errors.Is(err, keyring.ErrNotFound) {
+		t.Errorf("deleting the slot did not clear T1's marker: %v", err)
+	}
 	if _, ok := cache.Load(); ok {
-		t.Fatal("the exact rejected ticket became loadable after a later save")
+		t.Fatal("Delete left the cached ticket loadable")
+	}
+}
+
+func TestKeyringTicketCacheRejectDoesNotMarkAReplacement(t *testing.T) {
+	keyring.MockInit()
+	cache := NewKeyringTicketCache("svc", "pve", "https://h", "u@pam", "route")
+	cache.Save(CachedTicket{User: "u@pam", Ticket: "T2"})
+	cache.Reject("T1")
+	if _, err := keyring.Get(ticketRejectionService, cache.rejectionAccount("T1")); !errors.Is(err, keyring.ErrNotFound) {
+		t.Fatalf("Reject(T1) marked a slot containing T2: %v", err)
+	}
+	if got, ok := cache.Load(); !ok || got.Ticket != "T2" {
+		t.Fatalf("rejecting T1 changed replacement T2: %+v, %t", got, ok)
+	}
+}
+
+func TestKeyringTicketCacheRejectKeepsMarkerWhenConfirmationReadFails(t *testing.T) {
+	cache := NewKeyringTicketCache("svc", "pve", "https://h", "u@pam", "route")
+	slotReads := 0
+	markerStored, markerDeleted := false, false
+	get := func(service, account string) (string, error) {
+		if service == cache.Service {
+			slotReads++
+			if slotReads == 1 {
+				return `{"user":"u@pam","ticket":"T1"}`, nil
+			}
+			return "", errors.New("temporary keyring read failure")
+		}
+		return "", keyring.ErrNotFound
+	}
+	set := func(_, _, _ string) error {
+		markerStored = true
+		return nil
+	}
+	delete := func(_, _ string) error {
+		markerDeleted = true
+		return nil
+	}
+
+	cache.reject("T1", get, set, delete)
+	if !markerStored {
+		t.Fatal("Reject did not write the exact-ticket marker")
+	}
+	if markerDeleted {
+		t.Fatal("Reject removed the marker without confirming that the slot changed")
+	}
+}
+
+func TestKeyringTicketCacheRejectClearsMarkerAfterConfirmedReplacement(t *testing.T) {
+	cache := NewKeyringTicketCache("svc", "pve", "https://h", "u@pam", "route")
+	slotReads := 0
+	markerStored, markerDeleted := false, false
+	get := func(service, account string) (string, error) {
+		if service == cache.Service {
+			slotReads++
+			if slotReads == 1 {
+				return `{"user":"u@pam","ticket":"T1"}`, nil
+			}
+			return `{"user":"u@pam","ticket":"T2"}`, nil
+		}
+		return "", keyring.ErrNotFound
+	}
+	set := func(_, _, _ string) error {
+		markerStored = true
+		return nil
+	}
+	delete := func(_, _ string) error {
+		markerDeleted = true
+		return nil
+	}
+
+	cache.reject("T1", get, set, delete)
+	if !markerStored || !markerDeleted {
+		t.Fatalf("markerStored=%t markerDeleted=%t, want both true after confirmed replacement", markerStored, markerDeleted)
+	}
+}
+
+func TestKeyringTicketCacheDeleteKeepsMarkerWhenSlotDeleteFails(t *testing.T) {
+	cache := NewKeyringTicketCache("svc", "pve", "https://h", "u@pam", "route")
+	markerDeleted := false
+	get := func(service, _ string) (string, error) {
+		if service == cache.Service {
+			return `{"user":"u@pam","ticket":"T1"}`, nil
+		}
+		return "rejected", nil
+	}
+	delete := func(service, _ string) error {
+		if service == cache.Service {
+			return errors.New("temporary keyring delete failure")
+		}
+		markerDeleted = true
+		return nil
+	}
+
+	cache.delete(get, delete)
+	if markerDeleted {
+		t.Fatal("Delete removed the rejection marker without confirming slot deletion")
+	}
+}
+
+func TestKeyringTicketCacheLoadRereadsReplacementAfterRejectedMarker(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		replacement         string
+		oldRejected         bool
+		replacementRejected bool
+		wantTicket          string
+		wantReplacementMark bool
+		wantReread          bool
+	}{
+		{name: "unmarked ticket uses one slot read", replacement: `{"user":"u@pam","ticket":"T1"}`, wantTicket: "T1"},
+		{name: "unmarked replacement", replacement: `{"user":"u@pam","ticket":"T2"}`, oldRejected: true, wantTicket: "T2", wantReplacementMark: true, wantReread: true},
+		{name: "rejected replacement", replacement: `{"user":"u@pam","ticket":"T2"}`, oldRejected: true, replacementRejected: true, wantReplacementMark: true, wantReread: true},
+		{name: "unchanged ticket", replacement: `{"user":"u@pam","ticket":"T1"}`, oldRejected: true, wantReread: true},
+		{name: "replacement races marker cleanup", replacement: `{"user":"u@pam","ticket":"T2"}`, oldRejected: true, wantTicket: "T2", wantReplacementMark: true, wantReread: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cache := NewKeyringTicketCache("svc", "pve", "https://h", "u@pam", "route")
+			slotReads := 0
+			markerReads := map[string]int{}
+			get := func(service, account string) (string, error) {
+				if service == cache.Service {
+					slotReads++
+					if slotReads == 1 {
+						return `{"user":"u@pam","ticket":"T1"}`, nil
+					}
+					return tc.replacement, nil
+				}
+				markerReads[account]++
+				if (tc.oldRejected && account == cache.rejectionAccount("T1")) ||
+					(tc.replacementRejected && account == cache.rejectionAccount("T2")) {
+					return "rejected", nil
+				}
+				return "", keyring.ErrNotFound
+			}
+
+			got, ok := cache.load(get)
+			if tc.wantTicket == "" {
+				if ok {
+					t.Fatalf("Load returned rejected/unchanged ticket %+v", got)
+				}
+			} else if !ok || got.Ticket != tc.wantTicket {
+				t.Fatalf("Load = %+v, %t, want replacement %q", got, ok, tc.wantTicket)
+			}
+			wantSlotReads := 1
+			if tc.wantReread {
+				wantSlotReads++
+			}
+			if slotReads != wantSlotReads {
+				t.Errorf("slot reads = %d, want %d", slotReads, wantSlotReads)
+			}
+			wantOldMarkerReads := 1
+			if tc.wantReread && strings.Contains(tc.replacement, `"ticket":"T1"`) {
+				wantOldMarkerReads++
+			}
+			if markerReads[cache.rejectionAccount("T1")] != wantOldMarkerReads {
+				t.Errorf("old-ticket marker reads = %d, want %d", markerReads[cache.rejectionAccount("T1")], wantOldMarkerReads)
+			}
+			if tc.wantReplacementMark && markerReads[cache.rejectionAccount("T2")] != 1 {
+				t.Errorf("replacement marker reads = %d, want 1", markerReads[cache.rejectionAccount("T2")])
+			}
+		})
+	}
+}
+
+func TestRejectionMarkerSlotIdentityMatchesBackendCaseSemantics(t *testing.T) {
+	const ticket = "PVE:TicketBytesMustStayExact"
+	windowsUpper := rejectionAccountFor("PVE-Cli", "Ticket:User@Server", ticket, true)
+	windowsLower := rejectionAccountFor("pve-cli", "ticket:user@server", ticket, true)
+	if windowsUpper != windowsLower {
+		t.Fatalf("Windows slot case variants produced different rejection markers: %q != %q", windowsUpper, windowsLower)
+	}
+	otherBackendUpper := rejectionAccountFor("PVE-Cli", "Ticket:User@Server", ticket, false)
+	otherBackendLower := rejectionAccountFor("pve-cli", "ticket:user@server", ticket, false)
+	if otherBackendUpper == otherBackendLower {
+		t.Fatal("case-sensitive backend slot identities were normalized")
+	}
+	if rejectionAccountFor("pve-cli", "ticket:user@server", ticket, true) ==
+		rejectionAccountFor("pve-cli", "ticket:user@server", strings.ToLower(ticket), true) {
+		t.Fatal("ticket bytes were case-normalized in the rejection marker")
 	}
 }
 

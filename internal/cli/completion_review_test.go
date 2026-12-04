@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -39,6 +40,83 @@ func completeDirective(t *testing.T, args ...string) ([]string, string) {
 		}
 	}
 	return got, dir
+}
+
+func TestCompletionCachePrunesOnlyWhenEveryDatasetExpired(t *testing.T) {
+	cacheRoot := isolateCache(t)
+	var hits int32
+	srv := completionServer(t, &hits)
+	settings := &config.Settings{Provider: "pve", Server: srv.URL, AuthType: "token", TokenID: "u@pam!c"}
+	path := completionCachePath(settings)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now()
+	writeCache := func(entries map[string]compCacheEntry) {
+		t.Helper()
+		b, err := json.Marshal(entries)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeCache(map[string]compCacheEntry{
+		compGuests: {At: now.Add(-2 * completionCacheTTL), Items: []compEntry{{ID: "999", Name: "stale-guest", Kind: "qemu"}}},
+		compTags:   {At: now, Items: []compEntry{{ID: "fresh-tag"}}},
+	})
+
+	pruneExpiredCompletionCacheFiles(filepath.Join(cacheRoot, "pve-cli"), now)
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("cache file with an unexpired sibling dataset was removed: %v", err)
+	}
+	if got := complete(t, withCreds(srv, "vm", "start", "we")...); !reflect.DeepEqual(got, []string{"web-01\tvmid 100"}) {
+		t.Fatalf("expired guest dataset was not fetched: %q", got)
+	}
+	if got := atomic.LoadInt32(&hits); got != 1 {
+		t.Errorf("expired dataset API requests = %d, want 1", got)
+	}
+	if _, ok := readCompCache(path)[compTags]; !ok {
+		t.Error("writing the refreshed dataset discarded the unexpired sibling dataset")
+	}
+
+	expired := time.Now().Add(-2 * completionCacheTTL)
+	writeCache(map[string]compCacheEntry{
+		compGuests: {At: expired, Items: []compEntry{{ID: "100"}}},
+		compTags:   {At: expired, Items: []compEntry{{ID: "old-tag"}}},
+	})
+	pruneExpiredCompletionCacheFiles(filepath.Join(cacheRoot, "pve-cli"), time.Now())
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Errorf("fully expired cache file still exists (stat error %v)", err)
+	}
+}
+
+func TestCompletionCachePruningIgnoresRelativeDirectories(t *testing.T) {
+	dir := t.TempDir()
+	relativeDir, err := filepath.Rel(".", dir)
+	if err != nil {
+		t.Skipf("temporary directory is on a different volume: %v", err)
+	}
+	if filepath.IsAbs(relativeDir) {
+		t.Fatalf("relative path = %q, want relative", relativeDir)
+	}
+	path := filepath.Join(dir, "completion-expired.json")
+	contents, err := json.Marshal(map[string]compCacheEntry{
+		compGuests: {At: time.Now().Add(-2 * completionCacheTTL)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, contents, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	pruneExpiredCompletionCacheFiles(relativeDir, time.Now())
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("relative cache directory was pruned: %v", err)
+	}
 }
 
 // Slots the live completer doesn't own keep cobra's default (file) completion.

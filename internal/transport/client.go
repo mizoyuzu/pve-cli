@@ -217,7 +217,7 @@ func (c *Client) doAttempts(ctx context.Context, req *Request) ([]byte, error) {
 				continue
 			}
 			lastErr = &protocol.APIError{Kind: protocol.KindTransport, Message: transErr.Error()}
-			if errors.Is(transErr, ErrRedirectRefused) {
+			if errors.Is(transErr, ErrRedirectRefused) || errors.Is(transErr, auth.ErrTicketRedirectRefused) {
 				return nil, lastErr // deterministic: retrying hits the same redirect
 			}
 			continue // transport errors are always retryable for idempotent reqs

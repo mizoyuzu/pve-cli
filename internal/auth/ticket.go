@@ -316,12 +316,13 @@ func (t *TicketProvider) login(ctx context.Context, useCache bool) error {
 					adopt() // transient failure: the cached ticket is still valid
 					return nil
 				}
-				rejectCachedTicket(t.Cache, c.Ticket)
+				if confirmsRejectedTicket(err) {
+					rejectCachedTicket(t.Cache, c.Ticket)
+				}
 				t.tfaChain = false
 			case age >= ticketLifetime:
-				// An idle ticket past its known lifetime is just as unusable as
-				// a server-rejected one. Retire only this ticket, not the slot.
-				rejectCachedTicket(t.Cache, c.Ticket)
+				// Expiration is already checked on every load; don't persist a
+				// server-rejection marker without a renewal rejection.
 			}
 		}
 	}
@@ -363,9 +364,9 @@ func (t *TicketProvider) login(ctx context.Context, useCache bool) error {
 	return nil
 }
 
-// rejected reports whether a renewal failure means the ticket itself is no
-// good (an auth/permission rejection, or a TFA challenge instead of a
-// ticket), as opposed to a transient server or network problem.
+// rejected reports whether renewal should abandon the ticket for this request
+// (an auth/permission response or a TFA challenge), rather than keep it after a
+// transient server or network problem. Marker persistence is narrower below.
 func rejected(err error) bool {
 	if errors.Is(err, errRenewChallenge) {
 		return true
@@ -375,6 +376,17 @@ func rejected(err error) bool {
 		return ae.Kind == protocol.KindAuth || ae.Kind == protocol.KindPermission
 	}
 	return false
+}
+
+// confirmsRejectedTicket is narrower than rejected: a permission failure is
+// enough to fall back for this request, but it does not prove that the cached
+// ticket itself is invalid and must not poison later cache loads.
+func confirmsRejectedTicket(err error) bool {
+	if errors.Is(err, errRenewChallenge) {
+		return true
+	}
+	var ae *protocol.APIError
+	return errors.As(err, &ae) && ae.Kind == protocol.KindAuth && ae.StatusCode == http.StatusUnauthorized
 }
 
 var errRenewChallenge = errors.New("renewal answered with a TFA challenge")

@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -26,6 +25,7 @@ import (
 	"github.com/ciroiriarte/pve-cli/internal/auth"
 	"github.com/ciroiriarte/pve-cli/internal/config"
 	"github.com/ciroiriarte/pve-cli/internal/provider"
+	"github.com/ciroiriarte/pve-cli/internal/testenv"
 	"github.com/ciroiriarte/pve-cli/internal/transport"
 )
 
@@ -41,9 +41,10 @@ const (
 // accepts the full (TFA-confirmed) ticket.
 type totpServer struct {
 	*httptest.Server
-	mu      sync.Mutex
-	logins  []string // "password" | "challenge" | "renew"
-	headers []string
+	mu       sync.Mutex
+	logins   []string // "password" | "challenge" | "renew"
+	headers  []string
+	requests int
 }
 
 func newTOTPServer(t *testing.T) *totpServer {
@@ -59,6 +60,9 @@ func newTOTPServerWithTLS(t *testing.T, useTLS bool) *totpServer {
 	ts := &totpServer{}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api2/json/access/ticket", func(w http.ResponseWriter, r *http.Request) {
+		ts.mu.Lock()
+		ts.requests++
+		ts.mu.Unlock()
 		_ = r.ParseForm()
 		f := r.PostForm
 		ts.mu.Lock()
@@ -104,30 +108,26 @@ func newTOTPServerWithTLS(t *testing.T, useTLS bool) *totpServer {
 	return ts
 }
 
-type testHeaderRoundTripper struct {
-	base    http.RoundTripper
-	headers http.Header
-}
-
-func (rt testHeaderRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	clone := req.Clone(req.Context())
-	clone.Header = req.Header.Clone()
-	for name, values := range rt.headers {
-		for i, value := range values {
-			if i == 0 {
-				clone.Header.Set(name, value)
-			} else {
-				clone.Header.Add(name, value)
-			}
-		}
-	}
-	return rt.base.RoundTrip(clone)
-}
-
 func (ts *totpServer) loginLog() string {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
 	return strings.Join(ts.logins, ",")
+}
+
+func (ts *totpServer) requestCount() int {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	return ts.requests
+}
+
+func ticketVerificationHTTPClientFactory(router *testenv.TicketVerificationHTTPClientRouter) func(transport.TLSConfig, time.Duration, ...http.Header) (*http.Client, error) {
+	return func(tlsConfig transport.TLSConfig, timeout time.Duration, headers ...http.Header) (*http.Client, error) {
+		client, err := transport.NewHTTPClient(tlsConfig, timeout)
+		if err != nil {
+			return nil, err
+		}
+		return router.Route(client, headers...)
+	}
 }
 
 // noTTY makes the two-factor prompt unavailable (non-interactive run).
@@ -353,8 +353,8 @@ func TestAuthLoginRecoveryCandidateUnavailableDoesNotContactServer(t *testing.T)
 	if err == nil || !strings.Contains(err.Error(), "inspect keyring before sending a recovery code") {
 		t.Fatalf("recovery login error = %v, want fail-closed candidate lookup", err)
 	}
-	if got := ts.loginLog(); got != "" {
-		t.Errorf("ticket endpoint received %q before candidate keyring lookup succeeded", got)
+	if got := ts.requestCount(); got != 0 {
+		t.Errorf("ticket endpoint received %d requests before candidate keyring lookup succeeded", got)
 	}
 }
 
@@ -511,34 +511,8 @@ func TestAuthLoginProviderOverrideVerifiesWithoutDifferentProviderHeaders(t *tes
 	serverCert := ts.TLS.Certificates[0].Certificate[0]
 	certHash := sha256.Sum256(serverCert)
 	fingerprint := "sha256:" + hex.EncodeToString(certHash[:])
-	var dialMu sync.Mutex
-	var dialedAddresses []string
-	restoreHTTPClientFactory := provider.SetTicketVerificationHTTPClientFactoryForTest(func(tlsConfig transport.TLSConfig, timeout time.Duration, headers ...http.Header) (*http.Client, error) {
-		client, err := transport.NewHTTPClient(tlsConfig, timeout)
-		if err != nil {
-			return nil, err
-		}
-		base, ok := client.Transport.(*http.Transport)
-		if !ok {
-			return nil, fmt.Errorf("ticket verification test transport has unexpected type %T", client.Transport)
-		}
-		routed := base.Clone()
-		routed.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
-			dialMu.Lock()
-			dialedAddresses = append(dialedAddresses, address)
-			dialMu.Unlock()
-			if address != "same.example:443" {
-				return nil, fmt.Errorf("ticket verification dial target = %q, want same.example:443", address)
-			}
-			return (&net.Dialer{}).DialContext(ctx, network, ts.Listener.Addr().String())
-		}
-		if len(headers) > 0 && len(headers[0]) > 0 {
-			client.Transport = testHeaderRoundTripper{base: routed, headers: headers[0]}
-		} else {
-			client.Transport = routed
-		}
-		return client, nil
-	})
+	router := testenv.NewTicketVerificationHTTPClientRouter(ts.Server, "same.example:443")
+	restoreHTTPClientFactory := provider.SetTicketVerificationHTTPClientFactoryForTest(ticketVerificationHTTPClientFactory(router))
 	t.Cleanup(restoreHTTPClientFactory)
 	path := config.DefaultPath()
 	if err := config.Save(path, &config.File{
@@ -570,9 +544,7 @@ func TestAuthLoginProviderOverrideVerifiesWithoutDifferentProviderHeaders(t *tes
 	if !strings.Contains(stderr, "effective server") || !strings.Contains(stderr, savedPBSURL) {
 		t.Errorf("warning did not use the shared wording/endpoints: %q", stderr)
 	}
-	dialMu.Lock()
-	gotDialedAddresses := append([]string(nil), dialedAddresses...)
-	dialMu.Unlock()
+	gotDialedAddresses := router.DialedAddresses()
 	if len(gotDialedAddresses) == 0 {
 		t.Fatal("ticket verification did not dial the portless PVE endpoint")
 	}
@@ -626,25 +598,8 @@ func TestAuthLoginRedirectWarningDoesNotExposeLocationQuery(t *testing.T) {
 
 	certHash := sha256.Sum256(source.TLS.Certificates[0].Certificate[0])
 	fingerprint := "sha256:" + hex.EncodeToString(certHash[:])
-	restoreClientFactory := provider.SetTicketVerificationHTTPClientFactoryForTest(func(tlsConfig transport.TLSConfig, timeout time.Duration, headers ...http.Header) (*http.Client, error) {
-		client, err := transport.NewHTTPClient(tlsConfig, timeout, headers...)
-		if err != nil {
-			return nil, err
-		}
-		base, ok := client.Transport.(*http.Transport)
-		if !ok {
-			return nil, fmt.Errorf("ticket verification test transport has unexpected type %T", client.Transport)
-		}
-		routed := base.Clone()
-		routed.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
-			if address != "same.example:443" {
-				return nil, fmt.Errorf("ticket verification dial target = %q, want same.example:443", address)
-			}
-			return (&net.Dialer{}).DialContext(ctx, network, source.Listener.Addr().String())
-		}
-		client.Transport = routed
-		return client, nil
-	})
+	router := testenv.NewTicketVerificationHTTPClientRouter(source, "same.example:443")
+	restoreClientFactory := provider.SetTicketVerificationHTTPClientFactoryForTest(ticketVerificationHTTPClientFactory(router))
 	t.Cleanup(restoreClientFactory)
 
 	args := []string{"auth", "login", "https://same.example", "--profile", "redirect",
@@ -685,25 +640,8 @@ func TestAuthLoginMalformedRedirectLocationDoesNotExposeQuery(t *testing.T) {
 
 	certHash := sha256.Sum256(source.TLS.Certificates[0].Certificate[0])
 	fingerprint := "sha256:" + hex.EncodeToString(certHash[:])
-	restoreClientFactory := provider.SetTicketVerificationHTTPClientFactoryForTest(func(tlsConfig transport.TLSConfig, timeout time.Duration, headers ...http.Header) (*http.Client, error) {
-		client, err := transport.NewHTTPClient(tlsConfig, timeout, headers...)
-		if err != nil {
-			return nil, err
-		}
-		base, ok := client.Transport.(*http.Transport)
-		if !ok {
-			return nil, fmt.Errorf("ticket verification test transport has unexpected type %T", client.Transport)
-		}
-		routed := base.Clone()
-		routed.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
-			if address != "same.example:443" {
-				return nil, fmt.Errorf("ticket verification dial target = %q, want same.example:443", address)
-			}
-			return (&net.Dialer{}).DialContext(ctx, network, source.Listener.Addr().String())
-		}
-		client.Transport = routed
-		return client, nil
-	})
+	router := testenv.NewTicketVerificationHTTPClientRouter(source, "same.example:443")
+	restoreClientFactory := provider.SetTicketVerificationHTTPClientFactoryForTest(ticketVerificationHTTPClientFactory(router))
 	t.Cleanup(restoreClientFactory)
 
 	args := []string{"auth", "login", "https://same.example", "--profile", "malformed-redirect",

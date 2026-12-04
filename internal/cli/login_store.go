@@ -139,6 +139,7 @@ func commitLoginProfileLocked(
 	if f.Contexts == nil {
 		f.Contexts = map[string]config.Context{}
 	}
+	previousSecretRef := f.Profiles[profile].Auth.SecretRef
 
 	// The numeric generation is a best-effort per-profile high-water mark. The
 	// random suffix makes each staged keyring operation unique even when separate
@@ -178,7 +179,38 @@ func commitLoginProfileLocked(
 			fmt.Fprintf(stderrWriter(), "[pc] warning: could not record the keyring credential generation for profile %q: %v\n", profile, err)
 		}
 	}
+	retireReplacedLoginCredential(f, previousSecretRef)
 	return nil
+}
+
+func retireReplacedLoginCredential(f *config.File, previousRef string) {
+	service, account, ok := parseKeyringRef(previousRef)
+	if !ok || loginCredentialRefInUse(f, service, account) {
+		return
+	}
+	if err := deleteLoginCredential(service, account); err != nil && !errors.Is(err, keyring.ErrNotFound) {
+		fmt.Fprintf(stderrWriter(), "[pc] warning: could not remove the previous keyring credential: %v\n", err)
+	}
+}
+
+func loginCredentialRefInUse(f *config.File, service, account string) bool {
+	if f == nil {
+		return false
+	}
+	for _, profile := range f.Profiles {
+		refService, refAccount, ok := parseKeyringRef(profile.Auth.SecretRef)
+		if ok && sameLoginKeyringRefIdentity(refService, refAccount, service, account, runtime.GOOS == "windows") {
+			return true
+		}
+	}
+	return false
+}
+
+func sameLoginKeyringRefIdentity(serviceA, accountA, serviceB, accountB string, caseInsensitive bool) bool {
+	if caseInsensitive {
+		return strings.EqualFold(serviceA, serviceB) && strings.EqualFold(accountA, accountB)
+	}
+	return serviceA == serviceB && accountA == accountB
 }
 
 func cleanupStagedLoginCredential(account string, stored bool) {
@@ -518,7 +550,7 @@ func loginCredentialLockPathsFor(current *user.User, roots []string) ([]string, 
 	if len(paths) != 0 {
 		return paths, nil
 	}
-	return nil, fmt.Errorf("no safe shared login/config lock directory is available; blocked candidates: %s; ask an administrator to remove a foreign-owned or symlink lock directory, or repair the shared temp root; pc will not use TMPDIR, TMP, TEMP, a home directory, or a config path", strings.Join(blocked, "; "))
+	return nil, fmt.Errorf("no safe login/config lock directory is available; blocked candidates: %s; ask an administrator to remove foreign-owned or symlink lock directories, repair a verified system lock root, or restore the verified Windows LocalAppData lock root; pc will not use TMPDIR, TMP, TEMP, or a config path", strings.Join(blocked, "; "))
 }
 
 func loginCredentialLockPathFor(current *user.User, rootDir string) (string, error) {
@@ -529,8 +561,10 @@ func loginCredentialLockPathFor(current *user.User, rootDir string) (string, err
 		return "", fmt.Errorf("locate absolute system lock directory for login lock")
 	}
 	// The UID (or platform user SID) isolates the lock within a shared system
-	// temp root. The selected root is stable across processes and independent of
-	// TMPDIR, config overrides, and the account home.
+	// temp root. Selected roots are stable across processes and independent of
+	// caller-controlled TMPDIR and config overrides. Windows also includes a
+	// verified LocalAppData root so elevated and non-elevated invocations share
+	// a lock even when shared-temp security information is unreadable.
 	lockDir := filepath.Join(rootDir, loginCredentialLockDirectoryName(current.Uid))
 	if err := createLoginLockDirectory(lockDir, current.Uid); err != nil && !errors.Is(err, os.ErrExist) {
 		return "", fmt.Errorf("create login lock directory %q: %w", lockDir, err)

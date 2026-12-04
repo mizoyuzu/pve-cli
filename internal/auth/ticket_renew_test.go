@@ -144,6 +144,26 @@ func TestTicketCachedRenewal5xxAdoptsCachedTicket(t *testing.T) {
 	}
 }
 
+func TestTicketCachedRenewalPermissionFallsBackWithoutRejectionMarker(t *testing.T) {
+	s := &renewServer{renewStatus: http.StatusForbidden}
+	srv := s.start(t)
+	cache := &memCache{ok: true, c: CachedTicket{
+		User: tfaUser, Ticket: "PVE:cached", Issued: time.Now().Add(-70 * time.Minute),
+	}}
+	tp, _ := NewTicket(srv.URL, tfaUser, tfaPassword, srv.Client())
+	tp.Cache = cache
+
+	if got := cookieValue(t, tp); got != "PVE:t1" {
+		t.Fatalf("permission failure should retain the current-request password fallback, got %q", got)
+	}
+	if len(s.passwords) != 2 || s.passwords[0] != "PVE:cached" || s.passwords[1] != tfaPassword {
+		t.Errorf("renewal/fallback requests = %q, want cached ticket then password", s.passwords)
+	}
+	if cache.rejected["PVE:cached"] {
+		t.Error("unqualified 403 persisted a rejected-ticket marker")
+	}
+}
+
 // After Invalidate the provider never reloads the rejected ticket. A separate
 // marker lets other processes skip it without touching a concurrent replacement.
 func TestTicketInvalidateBypassesCacheWithoutDeleting(t *testing.T) {

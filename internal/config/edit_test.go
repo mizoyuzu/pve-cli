@@ -1,6 +1,7 @@
 package config
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -263,6 +264,7 @@ func TestGetValueRedactsAggregateSecretsAndSensitiveHeaders(t *testing.T) {
 	}
 	profile := f.Profiles["home"]
 	profile.Auth.Secret = "profile-secret"
+	profile.HeadersServer = "https://route-user:route-password@pve.example/gateway?token=route-query-secret#route-fragment-secret"
 	f.Profiles["home"] = profile
 	if err := Save(path, f); err != nil {
 		t.Fatal(err)
@@ -273,7 +275,10 @@ func TestGetValueRedactsAggregateSecretsAndSensitiveHeaders(t *testing.T) {
 		if err != nil {
 			t.Fatalf("GetValue(%q): %v", dotted, err)
 		}
-		for _, secret := range []string{"profile-secret", "Bearer header-secret"} {
+		for _, secret := range []string{
+			"profile-secret", "Bearer header-secret", "route-user", "route-password",
+			"route-query-secret", "route-fragment-secret",
+		} {
 			if strings.Contains(got, secret) {
 				t.Errorf("GetValue(%q) leaked %q: %s", dotted, secret, got)
 			}
@@ -284,6 +289,9 @@ func TestGetValueRedactsAggregateSecretsAndSensitiveHeaders(t *testing.T) {
 		if !strings.Contains(got, "source-pc") {
 			t.Errorf("GetValue(%q) = %q, want non-sensitive header value", dotted, got)
 		}
+		if dotted == "profiles.home" && !strings.Contains(got, "https://pve.example/gateway") {
+			t.Errorf("GetValue(%q) omitted sanitized headers_server: %s", dotted, got)
+		}
 	}
 
 	got, err := GetValue(path, "profiles.home.auth.secret")
@@ -292,6 +300,58 @@ func TestGetValueRedactsAggregateSecretsAndSensitiveHeaders(t *testing.T) {
 	}
 	if got != "profile-secret" {
 		t.Errorf("explicit secret leaf = %q, want the requested value", got)
+	}
+
+	got, err = GetValue(path, "profiles.home.headers_server")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "https://route-user:route-password@pve.example/gateway?token=route-query-secret#route-fragment-secret"; got != want {
+		t.Errorf("explicit headers_server leaf = %q, want the requested scalar value", got)
+	}
+}
+
+func TestSetValuePreservesMixedKeyProfilesMapping(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	contents := []byte(`profiles:
+  home:
+    provider: pve
+    server: https://pve.example:8006
+    headers:
+      X-Route: gateway
+    defaults:
+      output: table
+  42: keep-this-profile-entry
+`)
+	if err := os.WriteFile(path, contents, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SetValue(path, "profiles.home.defaults.output", "json"); err != nil {
+		t.Fatalf("SetValue on mixed-key profiles map: %v", err)
+	}
+	for dotted, want := range map[string]string{
+		"profiles.home.server":          "https://pve.example:8006",
+		"profiles.home.headers.X-Route": "gateway",
+		"profiles.home.defaults.output": "json",
+	} {
+		got, err := GetValue(path, dotted)
+		if err != nil {
+			t.Fatalf("GetValue(%q) after edit: %v", dotted, err)
+		}
+		if got != want {
+			t.Errorf("GetValue(%q) = %q, want %q", dotted, got, want)
+		}
+	}
+	m, err := loadMap(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	profiles, ok := m["profiles"].(map[any]any)
+	if !ok {
+		t.Fatalf("profiles mapping type = %T, want map[any]any", m["profiles"])
+	}
+	if got := profiles[42]; got != "keep-this-profile-entry" {
+		t.Errorf("non-string profile key value = %#v, want preserved entry", got)
 	}
 }
 

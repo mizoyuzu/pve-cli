@@ -80,16 +80,9 @@ func SetValue(path, dotted, value string) (clearedHeaders bool, err error) {
 	if isProfileEndpointPath(keys) {
 		clearedHeaders = clearHeadersForEndpointChange(m, keys[1], keys[2], value)
 	}
-	cur := m
-	for _, k := range keys[:len(keys)-1] {
-		next, ok := cur[k].(map[string]any)
-		if !ok {
-			next = map[string]any{}
-			cur[k] = next
-		}
-		cur = next
+	if err := setDottedValue(m, keys, coerceScalar(value)); err != nil {
+		return false, err
 	}
-	cur[keys[len(keys)-1]] = coerceScalar(value)
 
 	b, err := yaml.Marshal(m)
 	if err != nil {
@@ -114,16 +107,18 @@ func isProfileEndpointPath(keys []string) bool {
 }
 
 func clearHeadersForEndpointChange(m map[string]any, profileName, field, newValue string) bool {
-	profiles, ok := m["profiles"].(map[string]any)
+	profiles, ok := lookupStringKey(m, "profiles")
 	if !ok {
 		return false
 	}
-	profile, ok := profiles[profileName].(map[string]any)
+	profile, ok := lookupStringKey(profiles, profileName)
 	if !ok {
 		return false
 	}
-	oldServer, _ := profile["server"].(string)
-	oldProvider, _ := profile["provider"].(string)
+	oldServerValue, _ := lookupStringKey(profile, "server")
+	oldServer, _ := oldServerValue.(string)
+	oldProviderValue, _ := lookupStringKey(profile, "provider")
+	oldProvider, _ := oldProviderValue.(string)
 	newServer, newProvider := oldServer, oldProvider
 	if field == "server" {
 		newServer = newValue
@@ -133,15 +128,79 @@ func clearHeadersForEndpointChange(m map[string]any, profileName, field, newValu
 	if sameServerEndpoint(oldProvider, oldServer, newProvider, newServer) {
 		return false
 	}
-	value, exists := profile["headers"]
-	delete(profile, "headers")
-	delete(profile, "headers_server")
+	value, exists := lookupStringKey(profile, "headers")
+	deleteStringKey(profile, "headers")
+	deleteStringKey(profile, "headers_server")
 	return exists && hasConfiguredHeaders(value)
+}
+
+func setDottedValue(root map[string]any, keys []string, value any) error {
+	var current any = root
+	for _, key := range keys[:len(keys)-1] {
+		next, ok := lookupStringKey(current, key)
+		if !ok || !isMapValue(next) {
+			next = map[string]any{}
+			if !setStringKey(current, key, next) {
+				return fmt.Errorf("cannot set key %q in non-map config value", key)
+			}
+		}
+		current = next
+	}
+	if !setStringKey(current, keys[len(keys)-1], value) {
+		return fmt.Errorf("cannot set key %q in non-map config value", keys[len(keys)-1])
+	}
+	return nil
+}
+
+func isMapValue(value any) bool {
+	switch value.(type) {
+	case map[string]any, map[any]any:
+		return true
+	default:
+		return false
+	}
+}
+
+func lookupStringKey(value any, key string) (any, bool) {
+	switch node := value.(type) {
+	case map[string]any:
+		result, ok := node[key]
+		return result, ok
+	case map[any]any:
+		result, ok := node[key]
+		return result, ok
+	default:
+		return nil, false
+	}
+}
+
+func setStringKey(value any, key string, child any) bool {
+	switch node := value.(type) {
+	case map[string]any:
+		node[key] = child
+		return true
+	case map[any]any:
+		node[key] = child
+		return true
+	default:
+		return false
+	}
+}
+
+func deleteStringKey(value any, key string) {
+	switch node := value.(type) {
+	case map[string]any:
+		delete(node, key)
+	case map[any]any:
+		delete(node, key)
+	}
 }
 
 func hasConfiguredHeaders(value any) bool {
 	switch headers := value.(type) {
 	case map[string]any:
+		return len(headers) > 0
+	case map[any]any:
 		return len(headers) > 0
 	case map[string]string:
 		return len(headers) > 0
@@ -171,6 +230,8 @@ func redactAggregateValue(value any) any {
 				redacted[key] = "***redacted***"
 			case strings.EqualFold(key, "headers"):
 				redacted[key] = redactHeaderValues(child)
+			case strings.EqualFold(key, "headers_server"):
+				redacted[key] = sanitizeEndpointValue(child)
 			default:
 				redacted[key] = redactAggregateValue(child)
 			}
@@ -185,6 +246,8 @@ func redactAggregateValue(value any) any {
 				redacted[key] = "***redacted***"
 			case isString && strings.EqualFold(name, "headers"):
 				redacted[key] = redactHeaderValues(child)
+			case isString && strings.EqualFold(name, "headers_server"):
+				redacted[key] = sanitizeEndpointValue(child)
 			default:
 				redacted[key] = redactAggregateValue(child)
 			}
@@ -199,6 +262,17 @@ func redactAggregateValue(value any) any {
 	default:
 		return value
 	}
+}
+
+func sanitizeEndpointValue(value any) any {
+	if value == nil {
+		return nil
+	}
+	endpoint, ok := value.(string)
+	if !ok {
+		return "<invalid endpoint>"
+	}
+	return SanitizeEndpoint(endpoint)
 }
 
 func redactHeaderValues(value any) any {

@@ -86,19 +86,24 @@ func newConfigViewCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			display := *f
+			display.Profiles = make(map[string]config.Profile, len(f.Profiles))
 			for name, p := range f.Profiles {
+				p.HeadersServer = config.SanitizeEndpoint(p.HeadersServer)
 				if p.Auth.Secret != "" {
 					p.Auth.Secret = "***redacted***"
-					f.Profiles[name] = p
 				}
+				headers := make(config.Headers, len(p.Headers))
 				for headerName := range p.Headers {
+					headers[headerName] = p.Headers[headerName]
 					if config.SensitiveHeaderName(headerName) {
-						p.Headers[headerName] = "***redacted***"
-						f.Profiles[name] = p
+						headers[headerName] = "***redacted***"
 					}
 				}
+				p.Headers = headers
+				display.Profiles[name] = p
 			}
-			b, err := yaml.Marshal(f)
+			b, err := yaml.Marshal(&display)
 			if err != nil {
 				return err
 			}
@@ -742,7 +747,7 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 			if err != nil {
 				if ticketVerification.Verified && ticketVerification.TFA {
 					if ticketCached {
-						return fmt.Errorf("ticket verification succeeded and a route-scoped TFA ticket was cached, but the profile commit failed: %w", err)
+						return fmt.Errorf("ticket verification succeeded and a route-scoped TFA ticket was cached, but the profile commit failed: %w; recover without another TFA code by rerunning `pc auth login` non-interactively with the same profile, provider, server, TLS settings, and effective header route, clearing PVE_CLI_OTP and omitting --otp/--otp-ref (see docs/configuration.md#recovering-a-verified-login-after-a-profile-commit-failure)", err)
 					}
 					return fmt.Errorf("ticket verification succeeded, but the profile commit failed and the route-scoped TFA ticket could not be cached: %w", err)
 				}
@@ -954,9 +959,10 @@ type ticketVerificationResult = provider.TicketVerificationResult
 // verifyTicketLogin performs a ticket login at `auth login` time when a
 // two-factor code was supplied (--otp, --otp-ref, PVE_CLI_OTP) or stdin is a
 // terminal, so bad credentials or a rejected code fail the login (nothing is
-// saved). TFA tickets are staged in memory and published only after the profile
-// commit succeeds. A server that can't be reached only warns, like the
-// certificate probe. Non-interactive logins without a code stay offline.
+// saved). A verified TFA ticket is published to its exact route's cache before
+// the profile commit, so a failed commit can be recovered without another code.
+// A server that can't be reached only warns, like the certificate probe.
+// Non-interactive logins without a code stay offline.
 func verifyTicketLogin(ctx context.Context, path, profileName, providerName, server, user, password, otp, otpRef, fingerprint string, insecure bool, headers config.Headers) (ticketVerificationResult, error) {
 	var result ticketVerificationResult
 	// A TOTP code expires in seconds, so argv is acceptable for it; a typed

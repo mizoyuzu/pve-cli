@@ -417,7 +417,7 @@ func WarnProfileHeadersSkipped(w io.Writer, profile, headersServer, effectiveSer
 	if w == nil {
 		w = os.Stderr
 	}
-	fmt.Fprintf(w, "[pc] warning: saved headers for profile %q were not sent because the effective server %q differs from the endpoint %q headers were saved for; use --header/PVE_CLI_HEADERS or re-run `pc config header set` to bind headers to this server\n", profile, SanitizeEndpoint(effectiveServer), SanitizeEndpoint(headersServer))
+	fmt.Fprintf(w, "[pc] warning: saved headers for profile %q were not sent because the effective server %q differs from the endpoint %q headers were saved for; use --header/PVE_CLI_HEADERS or select profile %q with --profile before re-running `pc config header set` to bind headers to this server\n", profile, SanitizeEndpoint(effectiveServer), SanitizeEndpoint(headersServer), profile)
 }
 
 // WithDefaultPort fills in PBS's API port (8007) when a pbs server URL names no

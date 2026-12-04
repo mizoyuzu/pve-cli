@@ -121,6 +121,17 @@ func TestAuthLoginAndResolveShareSkippedHeaderWarning(t *testing.T) {
 	if _, err := config.Resolve(f, config.Overrides{Profile: "lab", Server: target, Warn: &resolveWarning}); err != nil {
 		t.Fatal(err)
 	}
+	for _, want := range []string{
+		`saved headers for profile "lab" were not sent`,
+		`https://old.example/saved/path`,
+		`https://new.example/api/path`,
+		`select profile "lab" with --profile`,
+		`pc config header set`,
+	} {
+		if !strings.Contains(resolveWarning.String(), want) {
+			t.Fatalf("Resolve did not emit expected skipped-header warning containing %q: %q", want, resolveWarning.String())
+		}
+	}
 
 	var loginErr error
 	loginWarning := captureStderr(t, func() {
@@ -617,13 +628,14 @@ func TestAuthLoginFallsBackInlineWhenCredentialSetFailsAfterCandidateCheck(t *te
 	}
 }
 
-func TestAuthLoginKeepsPreviousKeyringEntry(t *testing.T) {
+func TestAuthLoginRetiresUnsharedPreviousKeyringEntry(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		shared bool
+		name         string
+		shared       bool
+		wantRetained bool
 	}{
-		{name: "unshared legacy entry is retained"},
-		{name: "entry referenced by another profile is kept", shared: true},
+		{name: "unshared legacy entry is retired"},
+		{name: "entry referenced by another profile is kept", shared: true, wantRetained: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			keyring.MockInit()
@@ -655,8 +667,11 @@ func TestAuthLoginKeepsPreviousKeyringEntry(t *testing.T) {
 			}
 
 			got, err := keyring.Get("pve-cli", "lab")
-			if err != nil || got != "old-secret" {
+			if tc.wantRetained && (err != nil || got != "old-secret") {
 				t.Errorf("previous credential (shared=%t) = %q, %v; want old-secret retained", tc.shared, got, err)
+			}
+			if !tc.wantRetained && !errors.Is(err, keyring.ErrNotFound) {
+				t.Errorf("unshared previous credential = %q, %v; want it retired", got, err)
 			}
 		})
 	}
@@ -699,6 +714,36 @@ func TestConfigViewRedactsInlineSecret(t *testing.T) {
 	}
 	if !strings.Contains(out, "visible-value") {
 		t.Errorf("non-sensitive header value should remain visible:\n%s", out)
+	}
+}
+
+func TestConfigViewSanitizesHeadersServerWithoutChangingConfig(t *testing.T) {
+	path := withTempConfig(t)
+	const endpoint = "https://route-user:route-password@pve.example/gateway?token=route-query-secret#route-fragment-secret"
+	if err := config.Save(path, &config.File{Profiles: map[string]config.Profile{
+		"home": {Provider: "pve", Server: "https://pve.example:8006", HeadersServer: endpoint},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := runCLI(t, "config", "view")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "headers_server: https://pve.example/gateway") {
+		t.Errorf("config view omitted the sanitized header endpoint:\n%s", out)
+	}
+	for _, secret := range []string{"route-user", "route-password", "route-query-secret", "route-fragment-secret"} {
+		if strings.Contains(out, secret) {
+			t.Errorf("config view leaked %q:\n%s", secret, out)
+		}
+	}
+	f, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := f.Profiles["home"].HeadersServer; got != endpoint {
+		t.Errorf("config view changed persisted headers_server to %q, want original endpoint", got)
 	}
 }
 

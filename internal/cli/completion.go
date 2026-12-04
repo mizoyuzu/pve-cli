@@ -236,6 +236,9 @@ func loadCompletion(ctx context.Context, ov config.Overrides, set string) (compR
 	}
 	res := compResult{defaultRemote: id.Remote}
 	path := completionCachePath(id)
+	if path != "" {
+		pruneExpiredCompletionCacheFiles(filepath.Dir(path), time.Now())
+	}
 	if e, ok := readCompCache(path)[set]; ok {
 		if age := time.Since(e.At); age >= 0 && age < completionCacheTTL {
 			res.items = e.Items
@@ -266,6 +269,59 @@ func loadCompletion(ctx context.Context, ov config.Overrides, set string) (compR
 	writeCompCache(path, set, items)
 	res.items = items
 	return res, nil
+}
+
+// pruneExpiredCompletionCacheFiles removes only trusted cache files whose
+// every data set is expired. A fresh sibling set keeps the file, while the
+// requested set still has its own TTL check in loadCompletion below.
+func pruneExpiredCompletionCacheFiles(dir string, now time.Time) {
+	if dir == "" || !filepath.IsAbs(dir) || !cacheDirSafe(dir) {
+		return
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasPrefix(name, "completion-") || !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		path := filepath.Join(dir, name)
+		li, err := os.Lstat(path)
+		if err != nil || !cacheFileTrusted(li) {
+			continue
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			continue
+		}
+		fi, statErr := f.Stat()
+		b, readErr := io.ReadAll(io.LimitReader(f, maxCompCacheBytes))
+		closeErr := f.Close()
+		if statErr != nil || !os.SameFile(li, fi) || readErr != nil || closeErr != nil {
+			continue
+		}
+		var cached map[string]compCacheEntry
+		if json.Unmarshal(b, &cached) != nil {
+			continue
+		}
+		allExpired := true
+		for _, data := range cached {
+			age := now.Sub(data.At)
+			if age >= 0 && age < completionCacheTTL {
+				allExpired = false
+				break
+			}
+		}
+		if !allExpired || !cacheDirSafe(dir) {
+			continue
+		}
+		current, err := os.Lstat(path)
+		if err == nil && os.SameFile(li, current) && cacheFileTrusted(current) {
+			_ = os.Remove(path)
+		}
+	}
 }
 
 func fetchCompletion(ctx context.Context, p provider.Provider, set string) ([]compEntry, error) {

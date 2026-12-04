@@ -111,6 +111,74 @@ func TestAuthLoginTicketWritesTicketProfile(t *testing.T) {
 	}
 }
 
+func TestSuccessfulLoginRetiresOnlyUnreferencedKeyringSecret(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		oldRef     string
+		shared     bool
+		wantDelete bool
+	}{
+		{name: "unreferenced keyring ref", oldRef: "keyring://legacy-service/old-account", wantDelete: true},
+		{name: "keyring ref still shared", oldRef: "keyring://legacy-service/old-account", shared: true},
+		{name: "non-keyring ref", oldRef: "env:PC_TEST_OLD_SECRET"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			keyring.MockInit()
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			t.Setenv("PVE_CLI_CONFIG", path)
+			t.Setenv("PVE_CLI_PROFILE", "")
+			t.Setenv("PVE_CLI_CONTEXT", "")
+			t.Setenv("PVE_CLI_SERVER", "")
+			t.Setenv("PVE_CLI_HEADERS", "")
+			if err := keyring.Set("legacy-service", "old-account", "old-secret"); err != nil {
+				t.Fatal(err)
+			}
+			profiles := map[string]config.Profile{
+				"lab": {Provider: "pve", Server: "https://old.example:8006", Auth: config.AuthConfig{Type: "token", SecretRef: tc.oldRef}},
+			}
+			if tc.shared {
+				profiles["other"] = config.Profile{Auth: config.AuthConfig{SecretRef: tc.oldRef}}
+			}
+			if err := config.Save(path, &config.File{Profiles: profiles}); err != nil {
+				t.Fatal(err)
+			}
+
+			previousDelete := deleteLoginCredential
+			var deleted [][2]string
+			deleteLoginCredential = func(service, account string) error {
+				deleted = append(deleted, [2]string{service, account})
+				return previousDelete(service, account)
+			}
+			t.Cleanup(func() { deleteLoginCredential = previousDelete })
+
+			if _, err := runCLI(t, "auth", "login", "https://pve.example:8006",
+				"--token-id", "u@pam!new", "--token-secret", "new-secret", "--profile", "lab",
+				"--fingerprint", "sha256:"+strings.Repeat("ab", 32)); err != nil {
+				t.Fatalf("re-login: %v", err)
+			}
+			if got := len(deleted); (got == 1) != tc.wantDelete {
+				t.Errorf("keyring deletes = %v, wantDelete=%t", deleted, tc.wantDelete)
+			}
+			_, oldErr := keyring.Get("legacy-service", "old-account")
+			if tc.wantDelete && !errors.Is(oldErr, keyring.ErrNotFound) {
+				t.Errorf("superseded account still exists: %v", oldErr)
+			}
+			if !tc.wantDelete && oldErr != nil {
+				t.Errorf("shared or non-keyring account was removed: %v", oldErr)
+			}
+		})
+	}
+}
+
+func TestKeyringReferenceIdentityMatchesBackendCaseSemantics(t *testing.T) {
+	if !sameLoginKeyringRefIdentity("PVE-CLI", "Lab:1:Nonce", "pve-cli", "lab:1:nonce", true) {
+		t.Fatal("Windows keyring reference case variants should identify the same account")
+	}
+	if sameLoginKeyringRefIdentity("PVE-CLI", "Lab:1:Nonce", "pve-cli", "lab:1:nonce", false) {
+		t.Fatal("case-sensitive keyring references should remain byte-exact")
+	}
+}
+
 func TestAuthLoginTokenWritesTokenProfile(t *testing.T) {
 	keyring.MockInit()
 	cfg := filepath.Join(t.TempDir(), "config.yaml")

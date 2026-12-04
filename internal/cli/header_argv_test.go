@@ -1,7 +1,10 @@
 package cli
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/ciroiriarte/pve-cli/internal/config"
@@ -17,7 +20,8 @@ func TestSensitiveGlobalHeaderArgvWarnsWithoutExposingValue(t *testing.T) {
 	stderr := captureStderr(t, func() {
 		_, runErr = runCLI(t,
 			"--server", "https://pve.example:8006", "--token-id", "u@pam!cli", "--token-secret", "token-secret",
-			"--header", "X-API-Key: "+secret, "config", "test-auth", "--offline")
+			"--header", "X-API-Key: "+secret, "--header", "X-Auth-Token: another-sensitive-header",
+			"config", "test-auth", "--offline")
 	})
 	if runErr != nil {
 		t.Fatalf("config test-auth --offline: %v (stderr %q)", runErr, stderr)
@@ -25,8 +29,11 @@ func TestSensitiveGlobalHeaderArgvWarnsWithoutExposingValue(t *testing.T) {
 	if !strings.Contains(stderr, "credential-like custom header values supplied on argv") || !strings.Contains(stderr, "PVE_CLI_HEADERS") {
 		t.Errorf("missing argv header security warning: %q", stderr)
 	}
-	if strings.Contains(stderr, secret) {
+	if strings.Contains(stderr, secret) || strings.Contains(stderr, "another-sensitive-header") {
 		t.Errorf("header value leaked into stderr: %q", stderr)
+	}
+	if got := strings.Count(stderr, "credential-like custom header values supplied on argv"); got != 1 {
+		t.Errorf("sensitive header warning count = %d, want at most one: %q", got, stderr)
 	}
 
 	stderr = captureStderr(t, func() {
@@ -39,6 +46,28 @@ func TestSensitiveGlobalHeaderArgvWarnsWithoutExposingValue(t *testing.T) {
 	}
 	if strings.Contains(stderr, "credential-like custom header values supplied on argv") {
 		t.Errorf("ordinary routing header unexpectedly warned: %q", stderr)
+	}
+}
+
+func TestInvalidGlobalHeaderFailsBeforeNetworkRequest(t *testing.T) {
+	withTempConfig(t)
+	t.Setenv("PVE_CLI_PROFILE", "")
+	t.Setenv("PVE_CLI_CONTEXT", "")
+	t.Setenv("PVE_CLI_HEADERS", "")
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write([]byte(`{"data":{}}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	_, err := runCLI(t, "--server", srv.URL, "--token-id", "u@pam!cli", "--token-secret", "secret",
+		"--header", "not-a-header", "raw", "version")
+	if err == nil || !strings.Contains(err.Error(), "malformed header line") {
+		t.Fatalf("invalid --header error = %v, want malformed-header validation", err)
+	}
+	if got := hits.Load(); got != 0 {
+		t.Errorf("invalid --header sent %d network requests before failing", got)
 	}
 }
 

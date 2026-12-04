@@ -26,7 +26,7 @@ type TicketVerificationOptions struct {
 }
 
 // TicketVerificationResult reports the successful verification and any TFA
-// ticket staged in memory for publication after the profile commit.
+// ticket staged in memory for publication before the profile commit.
 type TicketVerificationResult struct {
 	Verified     bool
 	TFA          bool
@@ -54,7 +54,8 @@ func SetTicketVerificationHTTPClientFactoryForTest(
 
 // VerifyTicketLogin verifies ticket credentials without exposing the raw HTTP
 // client or header conversion to the CLI. TFA-confirmed tickets are staged in
-// memory; callers publish them only after committing the profile.
+// memory; callers publish them after verification and before committing the
+// profile so a failed config save does not discard the verified session.
 func VerifyTicketLogin(ctx context.Context, options TicketVerificationOptions) (TicketVerificationResult, error) {
 	var result TicketVerificationResult
 	client, err := ticketVerificationClientFactory(

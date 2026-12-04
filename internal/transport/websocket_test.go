@@ -13,12 +13,17 @@ import (
 )
 
 func TestDialWebsocketAuthAndUpgrade(t *testing.T) {
-	var sawAuth string
-	var sawCustom string
+	type requestHeaders struct {
+		authorization string
+		custom        string
+	}
+	gotHeaders := make(chan requestHeaders, 1)
 	up := websocket.Upgrader{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		sawAuth = r.Header.Get("Authorization")
-		sawCustom = r.Header.Get("X-Console-Route")
+		gotHeaders <- requestHeaders{
+			authorization: r.Header.Get("Authorization"),
+			custom:        r.Header.Get("X-Console-Route"),
+		}
 		c, err := up.Upgrade(w, r, nil)
 		if err != nil {
 			return
@@ -43,11 +48,12 @@ func TestDialWebsocketAuthAndUpgrade(t *testing.T) {
 	}
 	defer conn.Close()
 
-	if sawAuth != "PVEAPIToken=root@pam!cli=secret" {
-		t.Errorf("upgrade request missing token auth header; got %q", sawAuth)
+	got := <-gotHeaders
+	if got.authorization != "PVEAPIToken=root@pam!cli=secret" {
+		t.Errorf("upgrade request missing token auth header; got %q", got.authorization)
 	}
-	if sawCustom != "proxy-a" {
-		t.Errorf("upgrade request custom header = %q, want proxy-a", sawCustom)
+	if got.custom != "proxy-a" {
+		t.Errorf("upgrade request custom header = %q, want proxy-a", got.custom)
 	}
 	if err := conn.WriteMessage(websocket.TextMessage, []byte("ping")); err != nil {
 		t.Fatal(err)

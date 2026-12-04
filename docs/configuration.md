@@ -284,13 +284,47 @@ When a code is given (or stdin is a terminal), `auth login` performs the login
 against the server: a wrong password or a rejected code fails with exit code 2
 and saves nothing. A server that can't be reached only warns. Without a code
 and without a terminal, login stays offline, as for non-TFA users.
-After the server verifies a TFA login, its ticket is written to the reusable
-keyring cache for the exact provider, endpoint, user, and effective header route
-before the profile/config commit. If that later commit fails, the command reports
-that verification succeeded and the route-scoped ticket was cached; the session
-can still be reused for that verified route without consuming another recovery
-code. Failed or unavailable verification never publishes a ticket. Profile
-credentials and route changes still commit only after the existing checks pass.
+After the server verifies a TFA login, `pc` attempts to write its ticket to the
+reusable keyring cache for the exact provider, endpoint, user, and effective
+header route before the profile/config commit. If the cache write is confirmed
+and that later commit fails, the command reports that the ticket was cached; it
+can be reused for that verified route without another TFA/recovery-code
+exchange, after the profile and route are restored as described below. A cached
+ticket alone does not resume login: an invocation must resolve a
+profile/provider/endpoint/header route that selects the same cache slot. If
+cache persistence could not be confirmed and the config commit also fails, the
+command says the ticket was not cached; it cannot be reused, so after fixing
+the commit problem you will need a new TOTP or recovery code. Failed or
+unavailable verification never publishes a ticket. Profile credentials and
+route changes still commit only after the existing checks pass.
+
+#### Recovering a verified login after a profile-commit failure
+
+Use these steps only if `auth login` reports that the TFA ticket was cached but
+saving the profile failed. Do not send the TFA or recovery code again. Retry the
+profile save offline, without `--otp` or `--otp-ref`, and with stdin
+non-interactive so the command cannot prompt for another code:
+
+```sh
+PVE_CLI_OTP= pc auth login "$SERVER" --provider "$PROVIDER" \
+  --user "$USER" --password-ref env:PVE_CLI_PASSWORD --profile "$PROFILE" \
+  </dev/null
+```
+
+Use the same server, provider, profile, password, and TLS settings as the
+verified attempt; repeat the same `--fingerprint` or `--insecure` option if one
+was used. `</dev/null` makes stdin non-interactive; the password ref prevents a
+password prompt.
+If its effective route included `--header` or `PVE_CLI_HEADERS` overrides, pass
+the same header values again (and keep using them on subsequent commands) so the
+cached ticket's route matches. Ensure the selected profile's persisted headers
+and endpoint also match the verified route; if restoring saved headers, select
+the profile explicitly with `pc --profile "$PROFILE" config header set 'Name: value'`
+for each header before retrying. The offline login commits/selects the
+profile without contacting the ticket endpoint. Later commands must still
+resolve that same profile and exact route (for example, use `--profile "$PROFILE"`
+if another profile/context is selected) for the cached ticket to be reused.
+
 If profile headers or their endpoint binding change while ticket verification
 is in progress, login preserves the reloaded headers only when their effective
 route matches the route that was verified. A concurrent change to a different,
@@ -316,10 +350,12 @@ way and updates the cache; if renewal hits a server error, the still-valid
 ticket stays in use. If the server rejects a cached ticket on first use (e.g.
 its auth key changed), the provider writes a persistent rejection marker for
 that exact ticket and retries with a password login. The marker's account is a
-hash of the cache key and ticket, never the raw bearer ticket. It does not delete
-the cache slot, so a newer ticket published concurrently remains loadable by
-this and later CLI processes. A verified plain-password login marks the prior
-same-route cached TFA ticket rejected only after the profile commit succeeds.
+hash of the cache key and ticket, never the raw bearer ticket. It does not
+overwrite the cache slot, so a newer ticket published concurrently remains
+loadable. Replacing or deleting a slot clears its corresponding marker; a new
+ticket value also clears an older marker for that exact value. A verified
+plain-password login marks the prior same-route cached TFA ticket rejected only
+after the profile commit succeeds.
 `auth login` refuses a non-loopback `http://` server, and warns when a
 recovery key is given on the command line. Proxmox tickets expire after 2 h, so
 after ~2 h without any command the next one needs a new code: it prompts on a terminal, takes
