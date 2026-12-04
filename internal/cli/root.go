@@ -273,7 +273,17 @@ func (a *app) gateProvider() string {
 
 // outputOptions builds render options from the resolved global flags.
 func (a *app) outputOptions() (output.Options, error) {
+	return a.outputOptionsWithProfileDefault("")
+}
+
+func (a *app) outputOptionsWithProfileDefault(profileDefault string) (output.Options, error) {
 	fmtStr := a.format
+	if fmtStr == "" {
+		fmtStr = os.Getenv("PVE_CLI_OUTPUT")
+	}
+	if fmtStr == "" {
+		fmtStr = profileDefault
+	}
 	if fmtStr == "" {
 		fmtStr = "table"
 	}

@@ -153,9 +153,10 @@ func TestTicketLogin401IsNotRetried(t *testing.T) {
 	}
 }
 
-// A 401 on a request authenticated with a stale persisted ticket drops the
-// cache entry, logs in afresh, and replays the request once — including a
-// non-idempotent one.
+// A 401 on a request authenticated with a stale persisted ticket bypasses it
+// for this provider, logs in afresh, and replays the request once — including a
+// non-idempotent one. It leaves the shared cache untouched to avoid deleting a
+// ticket concurrently published by renewal.
 func TestStaleCachedTicketReauthAndRetryOnce(t *testing.T) {
 	var logins, posts int
 	mux := http.NewServeMux()
@@ -178,8 +179,8 @@ func TestStaleCachedTicketReauthAndRetryOnce(t *testing.T) {
 	if _, err := c.DoRaw(context.Background(), &Request{Method: http.MethodPost, Path: "/nodes/n1/qemu/100/status/start"}); err != nil {
 		t.Fatalf("want success after re-auth, got %v", err)
 	}
-	if posts != 2 || logins != 1 || cache.deletes != 1 {
-		t.Errorf("posts=%d logins=%d deletes=%d, want 2/1/1", posts, logins, cache.deletes)
+	if posts != 2 || logins != 1 || cache.deletes != 0 {
+		t.Errorf("posts=%d logins=%d deletes=%d, want 2/1/0", posts, logins, cache.deletes)
 	}
 
 	// With a verified (non-cache) ticket, a 401 is returned, not replayed.

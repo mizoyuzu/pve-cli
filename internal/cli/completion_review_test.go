@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
@@ -252,6 +253,90 @@ func TestCompleteSymlinkedCacheIgnored(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(target); string(b) != poisonCache() {
 		t.Error("symlink target was written through")
+	}
+}
+
+func TestCompletionCacheIsPartitionedByHeaderRoute(t *testing.T) {
+	isolateCache(t)
+	t.Setenv("PVE_CLI_PROFILE", "")
+	t.Setenv("PVE_CLI_CONTEXT", "")
+	t.Setenv("PVE_CLI_SERVER", "")
+	t.Setenv("PVE_CLI_HEADERS", "")
+	t.Setenv("PVE_CLI_TOKEN_ID", "")
+	t.Setenv("PC_TEST_COMPLETION_TOKEN", "route-cache-token")
+	t.Setenv("PVE_CLI_CONFIG", filepath.Join(t.TempDir(), "config.yaml"))
+
+	var requests atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api2/json/cluster/resources", func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		name := "alpha-guest"
+		if r.Header.Get("X-Project") == "beta" {
+			name = "beta-guest"
+		}
+		_, _ = w.Write([]byte(`{"data":[{"type":"qemu","vmid":100,"name":"` + name + `","node":"pve-01"}]}`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	path := config.DefaultPath()
+	if err := config.Save(path, &config.File{
+		CurrentContext: "home",
+		Contexts:       map[string]config.Context{"home": {Profile: "home"}},
+		Profiles: map[string]config.Profile{"home": {
+			Provider: "pve", Server: srv.URL,
+			Auth:    config.AuthConfig{Type: "token", TokenID: "u@pam!completion", SecretRef: "env:PC_TEST_COMPLETION_TOKEN"},
+			Headers: config.Headers{"X-Project": "alpha"},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	load := func() compResult {
+		t.Helper()
+		result, err := loadCompletion(context.Background(), config.Overrides{}, compGuests)
+		if err != nil {
+			t.Fatalf("load completion: %v", err)
+		}
+		return result
+	}
+	if got := load().items; len(got) != 1 || got[0].Name != "alpha-guest" {
+		t.Fatalf("route alpha suggestions = %#v", got)
+	}
+	if got := load().items; len(got) != 1 || got[0].Name != "alpha-guest" {
+		t.Fatalf("same-route cached suggestions = %#v", got)
+	}
+	if got := requests.Load(); got != 1 {
+		t.Fatalf("same route made %d API requests, want one (second read should hit cache)", got)
+	}
+
+	f, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile := f.Profiles["home"]
+	profile.Headers = config.Headers{"X-Project": "beta"}
+	f.Profiles["home"] = profile
+	if err := config.Save(path, f); err != nil {
+		t.Fatal(err)
+	}
+	if got := load().items; len(got) != 1 || got[0].Name != "beta-guest" {
+		t.Fatalf("route beta suggestions = %#v, want a fresh beta result", got)
+	}
+	if got := requests.Load(); got != 2 {
+		t.Errorf("different route made %d API requests, want a fresh request", got)
+	}
+
+	settingsA := &config.Settings{Provider: "pve", Server: srv.URL, AuthType: "token", TokenID: "u@pam!completion", Headers: config.Headers{"X-Project": "alpha"}}
+	settingsB := *settingsA
+	settingsB.Headers = config.Headers{"X-Project": "beta"}
+	pathA := completionCachePath(settingsA)
+	pathB := completionCachePath(&settingsB)
+	if pathA == pathB {
+		t.Fatal("different header routes share a completion cache path")
+	}
+	if strings.Contains(pathA, "alpha") || strings.Contains(pathA, "beta") || strings.Contains(pathB, "alpha") || strings.Contains(pathB, "beta") {
+		t.Errorf("cache paths expose header values: %q %q", pathA, pathB)
 	}
 }
 

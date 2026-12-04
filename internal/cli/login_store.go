@@ -234,17 +234,36 @@ func acquireLoginCredentialFileLocks(ctx context.Context, paths []string) ([]*fl
 	}
 	orderedPaths := append([]string(nil), paths...)
 	sort.Strings(orderedPaths)
-	locks := make([]*flock.Flock, 0, len(orderedPaths))
-	previousPath := ""
+	uniquePaths := make([]string, 0, len(orderedPaths))
+	identities := make([]os.FileInfo, 0, len(orderedPaths))
 	for _, path := range orderedPaths {
-		if path == previousPath {
+		info, err := prepareLoginCredentialLockFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("prepare shared login/config lock path %q: %w", path, err)
+		}
+		duplicate := false
+		for _, identity := range identities {
+			if os.SameFile(info, identity) {
+				duplicate = true
+				break
+			}
+		}
+		if duplicate {
 			continue
 		}
-		previousPath = path
-		lock := flock.New(path)
+		uniquePaths = append(uniquePaths, path)
+		identities = append(identities, info)
+	}
+
+	locks := make([]*flock.Flock, 0, len(uniquePaths))
+	for _, path := range uniquePaths {
+		lock := flock.New(path, flock.SetFlag(loginCredentialLockFileFlags()))
 		for {
 			acquired, err := tryLoginCredentialFileLock(ctx, lock, loginCredentialLockRetry)
 			if err != nil {
+				if acquired {
+					locks = append(locks, lock)
+				}
 				if ctx.Err() != nil {
 					warnLoginCredentialUnlockFailure(releaseLoginCredentialFileLocks(locks))
 					return nil, ctx.Err()
@@ -265,6 +284,64 @@ func acquireLoginCredentialFileLocks(ctx context.Context, paths []string) ([]*fl
 		}
 	}
 	return locks, nil
+}
+
+// prepareLoginCredentialLockFile creates a missing lock file without replacing
+// an existing path, and rejects symlinks and non-regular files. The Lstat/Stat
+// identity check detects a path swapped while it is inspected. POSIX inspection
+// and flock opens also use O_NOFOLLOW, so a symlink race fails closed.
+func prepareLoginCredentialLockFile(path string) (os.FileInfo, error) {
+	for {
+		linkInfo, err := os.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			f, createErr := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR|loginCredentialLockFileNoFollowFlag(), 0o600)
+			if errors.Is(createErr, os.ErrExist) {
+				continue
+			}
+			if createErr != nil {
+				return nil, createErr
+			}
+			openedInfo, statErr := f.Stat()
+			closeErr := f.Close()
+			if statErr != nil {
+				return nil, statErr
+			}
+			if closeErr != nil {
+				return nil, closeErr
+			}
+			linkInfo, err = os.Lstat(path)
+			if err != nil {
+				return nil, err
+			}
+			if !linkInfo.Mode().IsRegular() || !os.SameFile(openedInfo, linkInfo) {
+				return nil, fmt.Errorf("lock file changed while being created or is not a regular file")
+			}
+			return openedInfo, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		if linkInfo.Mode()&os.ModeSymlink != 0 || !linkInfo.Mode().IsRegular() {
+			return nil, fmt.Errorf("lock path is a symlink or not a regular file")
+		}
+
+		f, err := os.OpenFile(path, os.O_RDONLY|loginCredentialLockFileNoFollowFlag(), 0)
+		if err != nil {
+			return nil, err
+		}
+		openedInfo, statErr := f.Stat()
+		closeErr := f.Close()
+		if statErr != nil {
+			return nil, statErr
+		}
+		if closeErr != nil {
+			return nil, closeErr
+		}
+		if !openedInfo.Mode().IsRegular() || !os.SameFile(linkInfo, openedInfo) {
+			return nil, fmt.Errorf("lock file changed while being inspected")
+		}
+		return openedInfo, nil
+	}
 }
 
 // loginConfigFileLockPath places a persistent advisory lock next to the

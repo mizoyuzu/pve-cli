@@ -110,14 +110,18 @@ func completionCacheRoot() (string, error) {
 }
 
 // completionCachePath names the cache file for a backend identity: provider,
-// server, auth identity and TLS identity (pin/CA, so two tunnels behind the
-// same URL don't mix). Never the secret.
+// server, auth identity, TLS identity (pin/CA), and effective header route (so
+// projects selected on one gateway don't mix). Header values and secrets are
+// represented only by fingerprints and are never written to the cache path.
 func completionCachePath(s *config.Settings) string {
 	dir, err := completionCacheRoot()
 	if err != nil {
 		return ""
 	}
-	h := sha256.Sum256([]byte(strings.Join([]string{s.Provider, s.Server, s.AuthType, s.TokenID, s.User, s.TLSFinger, s.TLSCAFile}, "\x00")))
+	h := sha256.Sum256([]byte(strings.Join([]string{
+		s.Provider, s.Server, s.AuthType, s.TokenID, s.User, s.TLSFinger, s.TLSCAFile,
+		config.HeadersFingerprint(s.Headers),
+	}, "\x00")))
 	return filepath.Join(dir, "pve-cli", "completion-"+hex.EncodeToString(h[:8])+".json")
 }
 

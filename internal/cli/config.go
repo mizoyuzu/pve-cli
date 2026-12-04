@@ -165,7 +165,7 @@ func newConfigHeaderCmd(a *app) *cobra.Command {
 				rows = append(rows, []string{display})
 			}
 			t := output.Tabular{Columns: []string{"header"}, Rows: rows, Raw: structured}
-			opts, err := a.outputOptions()
+			opts, err := a.outputOptionsWithProfileDefault(profile.Defaults.Output)
 			if err != nil {
 				return err
 			}
@@ -188,6 +188,10 @@ func newConfigHeaderCmd(a *app) *cobra.Command {
 				if err != nil {
 					return err
 				}
+				normalizedEndpoint, ok := config.NormalizeEndpoint(profile.Provider, profile.Server)
+				if !ok {
+					return fmt.Errorf("profile %q server endpoint cannot be normalized for custom-header binding; use an ASCII hostname (IDNA/Punycode form for internationalized names)", profileName)
+				}
 				if len(profile.Headers) > 0 && !config.HeadersMatch(profile, profile.Provider, profile.Server) && !rebindHeaders {
 					return fmt.Errorf("profile %q headers are bound to a different endpoint; remove them with pc config header remove or pass --rebind to replace them", profileName)
 				}
@@ -205,7 +209,7 @@ func newConfigHeaderCmd(a *app) *cobra.Command {
 				}
 				headers[name] = value
 				profile.Headers = headers
-				profile.HeadersServer = normalizedHeaderEndpoint(profile.Provider, profile.Server)
+				profile.HeadersServer = normalizedEndpoint
 				f.Profiles[profileName] = profile
 				return config.Save(path, f)
 			})
@@ -700,11 +704,6 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 				} else {
 					fmt.Fprintln(stderrWriter(), "[pc] two-factor login OK, but no keyring is available to cache the ticket; each command will need PVE_CLI_OTP or a terminal prompt")
 				}
-			} else if ticketVerification.SupersededTicket != nil {
-				cache := pveauth.NewKeyringTicketCache(keyringService, provider, server, user, ticketVerificationEffectiveRoute.headersFingerprint)
-				if cached, ok := cache.Load(); ok && cached.Ticket == ticketVerification.SupersededTicket.Ticket {
-					cache.Delete()
-				}
 			}
 			fmt.Fprintf(os.Stdout, "saved profile %q and set it as the current context (%s)\n", profile, path)
 			// One-time onboarding nudge: the command tree is deep, so shell
@@ -896,10 +895,9 @@ func isDecimalGeneration(generation string) bool {
 }
 
 type ticketVerificationResult struct {
-	Verified         bool
-	TFA              bool
-	StagedTicket     *pveauth.CachedTicket
-	SupersededTicket *pveauth.CachedTicket
+	Verified     bool
+	TFA          bool
+	StagedTicket *pveauth.CachedTicket
 }
 
 // stagedTicketCache captures tickets produced by auth login without publishing
@@ -957,7 +955,6 @@ func verifyTicketLogin(ctx context.Context, provider, server, user, password, ot
 	if err != nil {
 		return result, err
 	}
-	realCache := tp.Cache
 	tp.OTP, tp.PromptOTP = otp, prompt
 	cache := &stagedTicketCache{}
 	tp.Cache = cache
@@ -975,12 +972,6 @@ func verifyTicketLogin(ctx context.Context, provider, server, user, password, ot
 		staged := *cache.ticket
 		staged.Cookies = append([]pveauth.CachedCookie(nil), cache.ticket.Cookies...)
 		result.StagedTicket = &staged
-	} else if !result.TFA && realCache != nil {
-		if previous, ok := realCache.Load(); ok {
-			copy := previous
-			copy.Cookies = append([]pveauth.CachedCookie(nil), previous.Cookies...)
-			result.SupersededTicket = &copy
-		}
 	}
 	return result, nil
 }

@@ -989,8 +989,55 @@ func TestConfigHeaderSetAddsToMatchingBinding(t *testing.T) {
 	}
 }
 
+func TestConfigHeaderSetRejectsUnnormalizableEndpoint(t *testing.T) {
+	for _, rebind := range []bool{false, true} {
+		name := "ordinary set"
+		args := []string{"config", "header", "set", "X-New-Route: local"}
+		if rebind {
+			name = "rebind"
+			args = []string{"config", "header", "set", "--rebind", "X-New-Route: local"}
+		}
+		t.Run(name, func(t *testing.T) {
+			path := withTempConfig(t)
+			t.Setenv("PVE_CLI_PROFILE", "")
+			t.Setenv("PVE_CLI_CONTEXT", "")
+			const server = "https://private-user:private-pass@bücher.example:8006/path?token=private-token"
+			const oldBinding = "https://old-gateway.example:8006"
+			if err := config.Save(path, &config.File{
+				CurrentContext: "home",
+				Contexts:       map[string]config.Context{"home": {Profile: "home"}},
+				Profiles: map[string]config.Profile{"home": {
+					Provider: "pve", Server: server,
+					Headers: config.Headers{"X-Existing-Route": "preserve-me"}, HeadersServer: oldBinding,
+				}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			_, err := runCLI(t, args...)
+			if err == nil || !strings.Contains(err.Error(), "ASCII hostname") || !strings.Contains(err.Error(), "IDNA/Punycode") {
+				t.Fatalf("set error = %v, want normalization guidance", err)
+			}
+			for _, sensitive := range []string{"private-user", "private-pass", "bücher.example", "private-token"} {
+				if strings.Contains(err.Error(), sensitive) {
+					t.Errorf("normalization error exposed %q: %v", sensitive, err)
+				}
+			}
+			f, loadErr := config.Load(path)
+			if loadErr != nil {
+				t.Fatal(loadErr)
+			}
+			profile := f.Profiles["home"]
+			if len(profile.Headers) != 1 || profile.Headers["X-Existing-Route"] != "preserve-me" || profile.HeadersServer != oldBinding {
+				t.Errorf("rejected set changed existing headers/binding: %+v", profile)
+			}
+		})
+	}
+}
+
 func TestConfigHeaderListToleratesMalformedAndReservedKeys(t *testing.T) {
 	path := withTempConfig(t)
+	t.Setenv("PVE_CLI_OUTPUT", "")
 	if err := config.Save(path, &config.File{
 		CurrentContext: "home",
 		Contexts:       map[string]config.Context{"home": {Profile: "home"}},
@@ -1024,6 +1071,7 @@ func TestConfigHeaderListToleratesMalformedAndReservedKeys(t *testing.T) {
 
 func TestConfigHeaderListStructuredOutput(t *testing.T) {
 	withTempConfig(t)
+	t.Setenv("PVE_CLI_OUTPUT", "")
 	if err := config.Save(config.DefaultPath(), &config.File{
 		CurrentContext: "home",
 		Contexts:       map[string]config.Context{"home": {Profile: "home"}},
@@ -1086,6 +1134,67 @@ func TestConfigHeaderListStructuredOutput(t *testing.T) {
 	}
 }
 
+func TestConfigHeaderListOutputFormatPrecedenceWithoutCredentials(t *testing.T) {
+	path := withTempConfig(t)
+	t.Setenv("PVE_CLI_PROFILE", "")
+	t.Setenv("PVE_CLI_CONTEXT", "")
+	if err := config.Save(path, &config.File{
+		CurrentContext: "home",
+		Contexts:       map[string]config.Context{"home": {Profile: "home"}},
+		Profiles: map[string]config.Profile{"home": {
+			Provider: "pve", Server: "https://home.example:8006",
+			Auth:     config.AuthConfig{SecretRef: "keyring://missing/never-resolve"},
+			Defaults: config.ProfileDefault{Output: "yaml"},
+			Headers:  config.Headers{"X-Route": "secret-route"},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name       string
+		envFormat  string
+		flagFormat string
+		wantFormat string
+	}{
+		{name: "environment", envFormat: "json", wantFormat: "json"},
+		{name: "profile default", wantFormat: "yaml"},
+		{name: "explicit flag wins", envFormat: "yaml", flagFormat: "json", wantFormat: "json"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("PVE_CLI_OUTPUT", tc.envFormat)
+			args := []string{"config", "header", "list"}
+			if tc.flagFormat != "" {
+				args = append(args, "--format", tc.flagFormat)
+			}
+			out, err := runCLI(t, args...)
+			if err != nil {
+				t.Fatalf("header list: %v", err)
+			}
+			if tc.wantFormat == "json" {
+				var got []map[string]any
+				if err := json.Unmarshal([]byte(out), &got); err != nil {
+					t.Fatalf("expected JSON output, got %q: %v", out, err)
+				}
+				if len(got) != 1 || got[0]["name"] != "X-Route" || len(got[0]) != 1 {
+					t.Errorf("header JSON = %#v, want name-only array", got)
+				}
+			} else {
+				var got []map[string]any
+				if err := yaml.Unmarshal([]byte(out), &got); err != nil {
+					t.Fatalf("expected YAML output, got %q: %v", out, err)
+				}
+				if len(got) != 1 || got[0]["name"] != "X-Route" || len(got[0]) != 1 {
+					t.Errorf("header YAML = %#v, want name-only array", got)
+				}
+			}
+			if strings.Contains(out, "secret-route") {
+				t.Errorf("header output leaked a value: %q", out)
+			}
+		})
+	}
+}
+
 func TestConfigHeaderRemoveMalformedRawName(t *testing.T) {
 	path := withTempConfig(t)
 	if err := config.Save(path, &config.File{
@@ -1122,9 +1231,12 @@ func TestConfigHeaderCommandsRequireSelectedProfile(t *testing.T) {
 }
 
 func TestGlobalHeaderFlagReachesAPIRequest(t *testing.T) {
-	var got string
+	got := make(chan string, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		got = r.Header.Get("X-Proxy-Route")
+		select {
+		case got <- r.Header.Get("X-Proxy-Route"):
+		default:
+		}
 		_, _ = w.Write([]byte(`{"data":{"version":"test"}}`))
 	}))
 	defer srv.Close()
@@ -1132,8 +1244,13 @@ func TestGlobalHeaderFlagReachesAPIRequest(t *testing.T) {
 	if _, err := runCLI(t, args...); err != nil {
 		t.Fatalf("raw version with --header: %v", err)
 	}
-	if got != "front" {
-		t.Errorf("API request custom header = %q, want front", got)
+	select {
+	case route := <-got:
+		if route != "front" {
+			t.Errorf("API request custom header = %q, want front", route)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("API request did not reach the test handler")
 	}
 }
 

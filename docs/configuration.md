@@ -301,8 +301,12 @@ renewed by passing it as the password, which keeps the TFA state and does not
 ask for a code; a long-running command renews its in-memory ticket the same
 way and updates the cache; if renewal hits a server error, the still-valid
 ticket stays in use. If the server rejects a cached ticket on first use (e.g.
-its auth key changed), the entry is dropped and the command logs in again
-once.
+its auth key changed), the current provider stops using it and retries with a
+password login. The persistent entry is not conditionally deleted: a concurrent
+renewal could publish a replacement between a cache read and delete. Other
+processes may retry the old entry until a successful TFA login or renewal
+replaces it. A successful non-TFA login likewise leaves a ticket scoped to the
+same provider, user, server and header route untouched.
 `auth login` refuses a non-loopback `http://` server, and warns when a
 recovery key is given on the command line. Proxmox tickets expire after 2 h, so after ~2 h without any
 command the next one needs a new code: it prompts on a terminal, takes

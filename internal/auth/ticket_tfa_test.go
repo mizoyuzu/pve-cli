@@ -459,8 +459,8 @@ func TestTicketInvalidateCacheAdopted(t *testing.T) {
 	if !tp.Invalidate() {
 		t.Fatal("Invalidate() = false for a cache-adopted ticket")
 	}
-	if cache.ok || cache.deletes != 1 {
-		t.Errorf("stale cache entry not deleted: %+v", cache)
+	if !cache.ok || cache.deletes != 0 || cache.c.Ticket != "PVE:stale" {
+		t.Errorf("invalidation must leave the shared cache entry untouched: %+v", cache)
 	}
 	tp.OTP = tfaCode
 	if _, err := applyGet(t, tp); err != nil {
@@ -474,8 +474,9 @@ func TestTicketInvalidateCacheAdopted(t *testing.T) {
 	}
 }
 
-// A plain (non-TFA) password login deletes a stale persisted TFA ticket.
-func TestTicketNonTFALoginClearsCache(t *testing.T) {
+// A plain (non-TFA) password login leaves a same-route cached ticket alone;
+// conditional deletion could erase a replacement published by renewal.
+func TestTicketNonTFALoginKeepsScopedCache(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api2/json/access/ticket", func(w http.ResponseWriter, _ *http.Request) {
 		w.Write([]byte(`{"data":{"ticket":"PVE:plain","CSRFPreventionToken":"c"}}`))
@@ -488,7 +489,7 @@ func TestTicketNonTFALoginClearsCache(t *testing.T) {
 	if err := tp.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if cache.ok || cache.deletes != 1 || cache.saves != 0 {
-		t.Errorf("non-TFA login must delete (not save) the cache entry: %+v", cache)
+	if !cache.ok || cache.c.Ticket != "PVE:old" || cache.deletes != 0 || cache.saves != 0 {
+		t.Errorf("non-TFA login must leave the scoped cache entry untouched: %+v", cache)
 	}
 }

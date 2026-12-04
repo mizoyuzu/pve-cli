@@ -102,18 +102,13 @@ func TestTicketCachedRenewal5xxAdoptsCachedTicket(t *testing.T) {
 	}
 }
 
-// failingDeleteCache is a cache whose Delete silently fails (entry stays).
-type failingDeleteCache struct{ memCache }
-
-func (f *failingDeleteCache) Delete() { f.deletes++ }
-
-// After Invalidate the provider never reloads the rejected ticket, even when
-// the keyring delete failed and Load still returns it.
-func TestTicketInvalidateBypassesCacheWhenDeleteFails(t *testing.T) {
+// After Invalidate the provider never reloads the rejected ticket, while the
+// shared cache remains untouched for other processes and concurrent renewals.
+func TestTicketInvalidateBypassesCacheWithoutDeleting(t *testing.T) {
 	s := &renewServer{}
 	srv := s.start(t)
 	tp, _ := NewTicket(srv.URL, tfaUser, tfaPassword, srv.Client())
-	cache := &failingDeleteCache{memCache{ok: true, c: CachedTicket{User: tfaUser, Ticket: "PVE:stale", Issued: time.Now()}}}
+	cache := &memCache{ok: true, c: CachedTicket{User: tfaUser, Ticket: "PVE:stale", Issued: time.Now()}}
 	tp.Cache = cache
 	if got := cookieValue(t, tp); got != "PVE:stale" {
 		t.Fatalf("want the cached ticket adopted first, got %q", got)
@@ -121,8 +116,8 @@ func TestTicketInvalidateBypassesCacheWhenDeleteFails(t *testing.T) {
 	if !tp.Invalidate() {
 		t.Fatal("Invalidate() = false for a cache-adopted ticket")
 	}
-	if !cache.ok {
-		t.Fatal("test setup: the failing delete must leave the entry")
+	if !cache.ok || cache.c.Ticket != "PVE:stale" || cache.deletes != 0 {
+		t.Fatalf("invalidation changed the shared cache entry: %+v", cache)
 	}
 	if got := cookieValue(t, tp); got != "PVE:t1" {
 		t.Errorf("re-login must not reload the rejected cached ticket, got %q", got)
@@ -130,9 +125,9 @@ func TestTicketInvalidateBypassesCacheWhenDeleteFails(t *testing.T) {
 }
 
 // A successful request verifies the adopted ticket: a later 401 no longer
-// invalidates it. And Invalidate deletes the entry only if it still holds the
-// ticket this provider used (another process may have stored a fresh one).
-func TestTicketVerifiedAndCompareBeforeDelete(t *testing.T) {
+// invalidates it. An unverified cache-adopted ticket is bypassed locally, but
+// never removed with a racy Load-then-Delete sequence.
+func TestTicketVerifiedAndInvalidateLeavesCache(t *testing.T) {
 	s := &renewServer{}
 	srv := s.start(t)
 
@@ -156,7 +151,7 @@ func TestTicketVerifiedAndCompareBeforeDelete(t *testing.T) {
 	if !tp2.Invalidate() {
 		t.Fatal("Invalidate() = false for an unverified cache-adopted ticket")
 	}
-	if !cache2.ok || cache2.deletes != 0 {
-		t.Errorf("a cache entry holding a different ticket must not be deleted: %+v", cache2)
+	if !cache2.ok || cache2.c.Ticket != "PVE:newer-from-another-process" || cache2.deletes != 0 {
+		t.Errorf("invalidation must leave a newer shared cache entry untouched: %+v", cache2)
 	}
 }

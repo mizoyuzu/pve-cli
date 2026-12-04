@@ -966,6 +966,46 @@ func TestLoginCredentialLockRetriesContentionErrors(t *testing.T) {
 	}
 }
 
+func TestLoginCredentialFileLocksDeduplicateHardlinks(t *testing.T) {
+	dir := t.TempDir()
+	firstPath := filepath.Join(dir, "first.lock")
+	secondPath := filepath.Join(dir, "second.lock")
+	if err := os.WriteFile(firstPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(firstPath, secondPath); err != nil {
+		t.Skipf("create hardlink alias: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	locks, err := acquireLoginCredentialFileLocks(ctx, []string{secondPath, firstPath})
+	if err != nil {
+		t.Fatalf("acquire hardlink aliases: %v", err)
+	}
+	defer func() { warnLoginCredentialUnlockFailure(releaseLoginCredentialFileLocks(locks)) }()
+	if len(locks) != 1 {
+		t.Errorf("acquired lock count = %d, want 1", len(locks))
+	}
+}
+
+func TestLoginCredentialFileLocksRejectSymlink(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target.lock")
+	link := filepath.Join(dir, "link.lock")
+	if err := os.WriteFile(target, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("create symlink: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := acquireLoginCredentialFileLocks(ctx, []string{link}); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("symlink lock path error = %v, want rejection", err)
+	}
+}
+
 func TestLoginCredentialLockNonContentionErrorFailsClosed(t *testing.T) {
 	root := t.TempDir()
 	firstPath := filepath.Join(root, "first.lock")

@@ -212,24 +212,17 @@ func (t *TicketProvider) Refresh(ctx context.Context) error {
 // Invalidate handles a 401: if the ticket in use was adopted from the
 // persisted cache and no request has succeeded with it yet, it is stale (e.g.
 // the server's auth key changed). Drop it from memory, stop consulting the
-// cache for this provider (so a failed keyring delete can't hand the same
-// ticket back), delete the cache entry only if it still holds that ticket
-// (another process may have stored a fresh one), and report true so the
-// caller retries once.
+// cache for this provider, and report true so the caller retries once. The
+// persistent entry is left alone: a Load-then-Delete can erase a newer ticket
+// published by a concurrent renewal.
 func (t *TicketProvider) Invalidate() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if !t.fromCache {
 		return false
 	}
-	used := t.ticket
 	t.clear()
 	t.skipCache = true
-	if t.Cache != nil {
-		if c, ok := t.Cache.Load(); ok && c.Ticket == used {
-			t.Cache.Delete()
-		}
-	}
 	return true
 }
 
@@ -350,15 +343,8 @@ func (t *TicketProvider) login(ctx context.Context, useCache bool) error {
 	}
 	t.set(res.cookies, res.csrf, res.ticket, t.clock())
 	t.tfaChain = t.tfa
-	switch {
-	case t.tfa:
+	if t.tfa {
 		t.save()
-	case t.Cache != nil:
-		// A plain password login supersedes any persisted TFA ticket for
-		// this user (e.g. TFA was removed): don't let a stale one win later.
-		if _, ok := t.Cache.Load(); ok {
-			t.Cache.Delete()
-		}
 	}
 	return nil
 }
