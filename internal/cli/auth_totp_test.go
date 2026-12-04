@@ -208,6 +208,9 @@ func TestAuthLoginChangedServerSkipsAndClearsSavedHeaders(t *testing.T) {
 			t.Errorf("stderr warning %q does not contain %q", stderr, want)
 		}
 	}
+	if got := ts.loginLog(); got != "password,challenge" {
+		t.Fatalf("ticket login requests = %q, want password,challenge", got)
+	}
 	ts.mu.Lock()
 	for i, got := range ts.headers {
 		if got != "" {
@@ -494,10 +497,6 @@ func TestAuthLoginReloadsHeadersBeforeSaving(t *testing.T) {
 			ts := httptest.NewServer(mux)
 			var releaseOnce sync.Once
 			releaseHandler := func() { releaseOnce.Do(func() { close(release) }) }
-			t.Cleanup(func() {
-				releaseHandler()
-				ts.Close()
-			})
 			path := config.DefaultPath()
 			headersServer := ""
 			if tc.rebindSkipped {
@@ -522,7 +521,25 @@ func TestAuthLoginReloadsHeadersBeforeSaving(t *testing.T) {
 				err    error
 				stderr string
 			}
-			done := make(chan loginResult, 1)
+			// Closing done publishes result and lets both the normal path and cleanup
+			// wait without consuming a result channel more than once.
+			done := make(chan struct{})
+			var result loginResult
+			waitForLogin := func() bool {
+				select {
+				case <-done:
+					return true
+				case <-time.After(5 * time.Second):
+					return false
+				}
+			}
+			t.Cleanup(func() {
+				releaseHandler()
+				ts.Close()
+				if !waitForLogin() {
+					t.Error("auth login goroutine did not finish within 5 seconds")
+				}
+			})
 			go func() {
 				var loginErr error
 				stderr := captureStderr(t, func() {
@@ -530,7 +547,8 @@ func TestAuthLoginReloadsHeadersBeforeSaving(t *testing.T) {
 						"--password-ref", "env:PC_TEST_TOTP_PW", "--profile", "tfa", "--otp", totpCode,
 						"--fingerprint", "sha256:"+strings.Repeat("ab", 32))
 				})
-				done <- loginResult{err: loginErr, stderr: stderr}
+				result = loginResult{err: loginErr, stderr: stderr}
+				close(done)
 			}()
 			select {
 			case <-entered:
@@ -555,7 +573,9 @@ func TestAuthLoginReloadsHeadersBeforeSaving(t *testing.T) {
 				}
 			}
 			releaseHandler()
-			result := <-done
+			if !waitForLogin() {
+				t.Fatal("auth login goroutine did not finish within 5 seconds")
+			}
 			if result.err != nil {
 				t.Fatalf("auth login: %v (stderr %q)", result.err, result.stderr)
 			}

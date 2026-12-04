@@ -25,7 +25,10 @@ import (
 	"github.com/ciroiriarte/pve-cli/internal/transport"
 )
 
-const keyringService = provider.KeyringService
+const (
+	keyringService           = provider.KeyringService
+	keyringGenerationService = keyringService + ".generation"
+)
 
 // otpPrompter returns the interactive two-factor prompt for user, or nil when
 // stdin is not a terminal (a TFA challenge then fails with a clear error).
@@ -647,7 +650,7 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 			}
 			if credentialStoredInKeyring {
 				generation := strings.TrimPrefix(stagedKeyringAccount, profile+":")
-				if err := keyring.Set(keyringService, "generation:"+profile, generation); err != nil {
+				if err := keyring.Set(keyringGenerationService, "generation:"+profile, generation); err != nil {
 					fmt.Fprintf(stderrWriter(), "[pc] warning: could not record the keyring credential generation for profile %q: %v\n", profile, err)
 				}
 			}
@@ -701,7 +704,7 @@ func profileHeadersEndpoint(profile config.Profile) string {
 }
 
 func readLoginKeyringGeneration(profile string) string {
-	generation, err := keyring.Get(keyringService, "generation:"+profile)
+	generation, err := keyring.Get(keyringGenerationService, "generation:"+profile)
 	if err != nil || !isDecimalGeneration(generation) {
 		return ""
 	}

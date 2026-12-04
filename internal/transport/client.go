@@ -238,7 +238,9 @@ func (c *Client) doAttempts(ctx context.Context, req *Request) ([]byte, error) {
 // attempt performs a single HTTP round-trip.
 func (c *Client) attempt(ctx context.Context, req *Request) (body []byte, status int, err error) {
 	u := *c.base
-	u.Path = "/api2/json" + req.Path
+	basePath := strings.TrimRight(c.base.Path, "/")
+	u.Path = basePath + "/api2/json" + req.Path
+	u.RawPath = ""
 
 	// Only POST/PUT/PATCH carry a request body; for GET/DELETE/etc. any params
 	// go in the query string (PVE rejects a body on DELETE with HTTP 501).

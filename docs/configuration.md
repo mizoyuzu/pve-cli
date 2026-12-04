@@ -73,6 +73,10 @@ custom-header route when headers are set.
 Custom headers are sent on API requests, ticket login, and console websocket
 upgrades. They can be configured per profile:
 
+Server URLs may include a base path, such as a reverse-proxy prefix
+(`https://gateway.example/team-a`). That path is preserved for API, ticket, and
+WebSocket requests.
+
 ```yaml
 profiles:
   homelab:
@@ -139,19 +143,24 @@ new header to the profile's current normalized endpoint.
 > **Security:** values saved with `pc config header set` are stored in the
 > config file in plaintext. The app-managed config file is written with mode
 > `0600`; prefer `PVE_CLI_HEADERS` for secret header values.
+>
+> Remove persisted headers before downgrading to an older `pc` binary: versions
+> without header-aware redaction may print their values through aggregate
+> `pc config get` output.
 
 ## Authentication
 
 Each keyring-backed `pc auth login` stores a credential under the next
 generation account (`<profile>:<n>`, for example `lab:1`) and points the saved
-profile at that entry. The committed generation high-water mark is tracked
-independently in the OS keyring (`generation:<profile>`), so restoring an older
-config cannot cause a committed generation to be reused. Accounts referenced by
-any profile are also skipped. If a login is interrupted after writing the
-credential but before saving the config, the high-water mark is unchanged and
-the next login reuses that same unreferenced generation to reclaim the
-abandoned entry. Previously committed entries are left in place; failed config
-saves remove only the newly staged entry.
+profile at that entry. The committed generation high-water mark is tracked in a
+separate OS keyring metadata service (`pve-cli.generation`, account
+`generation:<profile>`), so restoring an older config cannot cause a committed
+generation to be reused and metadata cannot overwrite a credential account.
+Accounts referenced by any profile are also skipped. If a login is interrupted
+after writing the credential but before saving the config, the high-water mark
+is unchanged and the next login reuses that same unreferenced generation to
+reclaim the abandoned entry. Previously committed entries are left in place;
+failed config saves remove only the newly staged entry.
 
 ### API token (recommended)
 

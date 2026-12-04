@@ -58,6 +58,38 @@ func TestCustomHeadersOnGetAndPost(t *testing.T) {
 	t.Errorf("custom header name was not canonicalized; received names %v", gotHeaderNames)
 }
 
+func TestClientPreservesBasePathAndCustomHeader(t *testing.T) {
+	type observedRequest struct {
+		path   string
+		header string
+	}
+	gotRequest := make(chan observedRequest, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotRequest <- observedRequest{path: r.URL.Path, header: r.Header.Get("X-Proxy-Route")}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"data":null}`))
+	}))
+	defer srv.Close()
+
+	client, err := New(Options{
+		BaseURL: srv.URL + "/team-a",
+		Headers: http.Header{"X-Proxy-Route": {"gateway"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.DoRaw(context.Background(), &Request{Method: http.MethodGet, Path: "/version"}); err != nil {
+		t.Fatalf("GET: %v", err)
+	}
+	got := <-gotRequest
+	if got.path != "/team-a/api2/json/version" {
+		t.Errorf("request path = %q, want /team-a/api2/json/version", got.path)
+	}
+	if got.header != "gateway" {
+		t.Errorf("custom header = %q, want gateway", got.header)
+	}
+}
+
 func TestNewHTTPClientCarriesCustomHeaders(t *testing.T) {
 	var got string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -352,6 +352,49 @@ func TestAuthLoginGenerationSurvivesRestoringOlderConfig(t *testing.T) {
 	}
 }
 
+func TestAuthLoginGenerationMarkersUseSeparateKeyringService(t *testing.T) {
+	keyring.MockInit()
+	path := withTempConfig(t)
+	login := func(profile, secret string) {
+		t.Helper()
+		if _, err := runCLI(t, "auth", "login", "https://pve1:8006", "--token-id", "svc@pve!cli",
+			"--token-secret", secret, "--profile", profile, "--fingerprint", "sha256:AB"); err != nil {
+			t.Fatalf("auth login for profile %q: %v", profile, err)
+		}
+	}
+	login("generation:lab", "first-secret")
+	login("lab:1", "second-secret")
+
+	f, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for profile, want := range map[string]string{
+		"generation:lab": "keyring://pve-cli/generation:lab:1",
+		"lab:1":          "keyring://pve-cli/lab:1:1",
+	} {
+		p, ok := f.Profiles[profile]
+		if !ok {
+			t.Fatalf("profile %q missing from config", profile)
+		}
+		if p.Auth.SecretRef != want {
+			t.Errorf("profile %q secret_ref = %q, want %q", profile, p.Auth.SecretRef, want)
+		}
+		account := strings.TrimPrefix(p.Auth.SecretRef, "keyring://pve-cli/")
+		secret, getErr := keyring.Get(keyringService, account)
+		wantSecret := map[string]string{"generation:lab": "first-secret", "lab:1": "second-secret"}[profile]
+		if getErr != nil || secret != wantSecret {
+			t.Errorf("profile %q credential = %q, %v; want %q", profile, secret, getErr, wantSecret)
+		}
+	}
+	if got, err := keyring.Get(keyringService, "generation:lab:1"); err != nil || got != "first-secret" {
+		t.Errorf("first credential after second login = %q, %v; want first-secret", got, err)
+	}
+	if got, err := keyring.Get(keyringGenerationService, "generation:lab:1"); err != nil || got != "1" {
+		t.Errorf("second profile marker = %q, %v; want metadata value 1", got, err)
+	}
+}
+
 func TestAuthLoginReclaimsUnreferencedKeyringGeneration(t *testing.T) {
 	keyring.MockInit()
 	path := withTempConfig(t)

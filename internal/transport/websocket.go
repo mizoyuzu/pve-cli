@@ -20,7 +20,9 @@ func (c *Client) DialWebsocket(ctx context.Context, path string, query url.Value
 	if c.base.Scheme == "http" {
 		u.Scheme = "ws"
 	}
-	u.Path = "/api2/json" + path
+	basePath := strings.TrimRight(c.base.Path, "/")
+	u.Path = basePath + "/api2/json" + path
+	u.RawPath = ""
 	u.RawQuery = query.Encode()
 
 	hdr := cloneHeader(c.headers)

@@ -56,3 +56,30 @@ func TestDialWebsocketAuthAndUpgrade(t *testing.T) {
 		t.Errorf("echo failed: msg=%q err=%v", msg, err)
 	}
 }
+
+func TestDialWebsocketPreservesBasePath(t *testing.T) {
+	gotPath := make(chan string, 1)
+	up := websocket.Upgrader{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath <- r.URL.Path
+		c, err := up.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		_ = c.Close()
+	}))
+	defer srv.Close()
+
+	cl, err := New(Options{BaseURL: srv.URL + "/team-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := cl.DialWebsocket(context.Background(), "/nodes/n/qemu/100/vncwebsocket", url.Values{})
+	if err != nil {
+		t.Fatalf("DialWebsocket: %v", err)
+	}
+	_ = conn.Close()
+	if got := <-gotPath; got != "/team-a/api2/json/nodes/n/qemu/100/vncwebsocket" {
+		t.Errorf("websocket path = %q, want /team-a/api2/json/nodes/n/qemu/100/vncwebsocket", got)
+	}
+}
