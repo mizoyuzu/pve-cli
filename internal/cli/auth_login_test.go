@@ -3,9 +3,11 @@ package cli
 import (
 	"errors"
 	"os"
+	"os/exec"
 	"os/user"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -231,6 +233,7 @@ func TestAuthLoginConcurrentTransactionsCommitDistinctCredentials(t *testing.T) 
 func TestAuthLoginGeneratedCredentialTransactionsSerializeAcrossConfigs(t *testing.T) {
 	keyring.MockInit()
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("TMPDIR", t.TempDir())
 	root := t.TempDir()
 	failedPath := filepath.Join(root, "failed", "config.yaml")
 	winnerPath := filepath.Join(root, "winner", "config.yaml")
@@ -287,6 +290,19 @@ func TestAuthLoginGeneratedCredentialTransactionsSerializeAcrossConfigs(t *testi
 		t.Fatalf("failed transaction returned before reaching the save callback: %v", <-failedResult)
 	case <-time.After(5 * time.Second):
 		t.Fatal("failed transaction did not reach its save callback")
+	}
+
+	firstLockPath, err := loginCredentialLockPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", t.TempDir())
+	secondLockPath, err := loginCredentialLockPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if firstLockPath != secondLockPath {
+		t.Fatalf("login lock path changed across TMPDIR values: %q != %q", firstLockPath, secondLockPath)
 	}
 
 	// A second descriptor must not acquire the lock while the first transaction
@@ -347,6 +363,7 @@ func TestAuthLoginGeneratedCredentialTransactionsSerializeAcrossConfigs(t *testi
 func TestLoginCredentialLockPathIgnoresXDGAndConfigOverrides(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("PVE_CLI_CONFIG", filepath.Join(t.TempDir(), "first.yaml"))
+	t.Setenv("TMPDIR", t.TempDir())
 	badHome := filepath.Join(t.TempDir(), "home-is-not-a-directory")
 	if err := os.WriteFile(badHome, []byte("unwritable home placeholder"), 0o600); err != nil {
 		t.Fatal(err)
@@ -359,6 +376,7 @@ func TestLoginCredentialLockPathIgnoresXDGAndConfigOverrides(t *testing.T) {
 
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("PVE_CLI_CONFIG", filepath.Join(t.TempDir(), "second.yaml"))
+	t.Setenv("TMPDIR", t.TempDir())
 	second, err := loginCredentialLockPath()
 	if err != nil {
 		t.Fatal(err)
@@ -368,6 +386,107 @@ func TestLoginCredentialLockPathIgnoresXDGAndConfigOverrides(t *testing.T) {
 	}
 	if strings.Contains(first, filepath.Join(".pve-cli", "auth-login.lock")) {
 		t.Errorf("login lock still uses the home-directory path: %q", first)
+	}
+}
+
+func TestLoginCredentialLockIsSharedAcrossProcessesAndTMPDIRValues(t *testing.T) {
+	const probeEnv = "PC_LOGIN_LOCK_PROBE"
+	if os.Getenv(probeEnv) == "1" {
+		lockPath, err := loginCredentialLockPath()
+		if err != nil {
+			t.Fatal(err)
+		}
+		probe := flock.New(lockPath)
+		acquired, err := probe.TryLock()
+		if err != nil {
+			t.Fatalf("probe shared login lock: %v", err)
+		}
+		if acquired {
+			_ = probe.Unlock()
+			t.Fatal("child process acquired the login lock held by the parent")
+		}
+		return
+	}
+
+	firstTemp, secondTemp := t.TempDir(), t.TempDir()
+	setLoginLockTempEnv(t, firstTemp)
+	lockPath, err := loginCredentialLockPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	held := flock.New(lockPath)
+	acquired, err := held.TryLock()
+	if err != nil || !acquired {
+		t.Fatalf("hold parent login lock: acquired=%t err=%v", acquired, err)
+	}
+	defer held.Unlock()
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestLoginCredentialLockIsSharedAcrossProcessesAndTMPDIRValues$")
+	cmd.Env = loginLockProbeEnv(os.Environ(), secondTemp, probeEnv)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("child login-lock probe failed: %v\n%s", err, output)
+	}
+}
+
+func setLoginLockTempEnv(t *testing.T, root string) {
+	t.Helper()
+	t.Setenv("TMPDIR", root)
+	t.Setenv("TMP", root)
+	t.Setenv("TEMP", root)
+}
+
+func loginLockProbeEnv(environment []string, tempRoot, probeEnv string) []string {
+	filtered := make([]string, 0, len(environment)+4)
+	for _, entry := range environment {
+		key, _, _ := strings.Cut(entry, "=")
+		if strings.EqualFold(key, "TMPDIR") || strings.EqualFold(key, "TMP") || strings.EqualFold(key, "TEMP") || strings.EqualFold(key, probeEnv) {
+			continue
+		}
+		filtered = append(filtered, entry)
+	}
+	return append(filtered,
+		"TMPDIR="+tempRoot,
+		"TMP="+tempRoot,
+		"TEMP="+tempRoot,
+		probeEnv+"=1",
+	)
+}
+
+func TestLoginCredentialLockDirectoryNameIsPerUser(t *testing.T) {
+	first := loginCredentialLockDirectoryName("user-one")
+	second := loginCredentialLockDirectoryName("user-two")
+	if first == second {
+		t.Fatalf("different OS users share lock directory name %q", first)
+	}
+	if got := loginCredentialLockDirectoryName("user-one"); got != first {
+		t.Fatalf("same OS user produced unstable lock directory name %q, want %q", got, first)
+	}
+}
+
+func TestLoginCredentialLockRejectsPrecreatedForeignOwnedDirectory(t *testing.T) {
+	if runtime.GOOS != "windows" && runtime.GOOS != "linux" && runtime.GOOS != "darwin" && runtime.GOOS != "freebsd" && runtime.GOOS != "openbsd" && runtime.GOOS != "netbsd" && runtime.GOOS != "dragonfly" && runtime.GOOS != "solaris" && runtime.GOOS != "aix" && runtime.GOOS != "illumos" {
+		t.Skip("OS-specific lock-directory ownership verification is unavailable")
+	}
+	current, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreignID := current.Uid + ".foreign"
+	if runtime.GOOS != "windows" {
+		uid, parseErr := strconv.ParseUint(current.Uid, 10, 64)
+		if parseErr != nil {
+			t.Fatalf("parse current UID %q: %v", current.Uid, parseErr)
+		}
+		foreignID = strconv.FormatUint(uid+1, 10)
+	}
+	root := t.TempDir()
+	occupied := filepath.Join(root, loginCredentialLockDirectoryName(foreignID))
+	if err := os.Mkdir(occupied, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_, err = loginCredentialLockPathFor(&user.User{Uid: foreignID}, root)
+	if err == nil || !strings.Contains(err.Error(), "different OS user") {
+		t.Fatalf("pre-created lock directory error = %v, want foreign-owner rejection", err)
 	}
 }
 
@@ -458,6 +577,41 @@ func TestLoginCredentialLockWaitIsBoundedAndReleasesCleanly(t *testing.T) {
 	}
 	if err := probe.Unlock(); err != nil {
 		t.Fatalf("release probe lock: %v", err)
+	}
+}
+
+func TestLoginCredentialProcessGateWaitIsBounded(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	firstDone := make(chan error, 1)
+	go func() {
+		firstDone <- withLoginCredentialLockTimeout(time.Second, func() error {
+			close(entered)
+			<-release
+			return nil
+		})
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("first process-local lock transaction did not enter")
+	}
+
+	called := false
+	err := withLoginCredentialLockTimeout(80*time.Millisecond, func() error {
+		called = true
+		return nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "busy shared login/config lock") {
+		t.Errorf("process-gate wait error = %v, want bounded busy-lock error", err)
+	}
+	if called {
+		t.Error("transaction ran while another same-process transaction held the process gate")
+	}
+	close(release)
+	if err := <-firstDone; err != nil {
+		t.Fatalf("first process-local lock transaction: %v", err)
 	}
 }
 

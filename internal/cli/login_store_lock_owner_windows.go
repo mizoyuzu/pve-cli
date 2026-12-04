@@ -5,10 +5,48 @@ package cli
 import (
 	"fmt"
 	"os"
+	"os/user"
+	"path/filepath"
 	"strings"
 
 	"golang.org/x/sys/windows"
 )
+
+func loginCredentialSystemLockRoot(_ *user.User) (string, error) {
+	windowsDir, err := windows.GetSystemWindowsDirectory()
+	if err != nil {
+		return "", fmt.Errorf("locate the system Windows directory: %w", err)
+	}
+	root := filepath.Join(windowsDir, "Temp")
+	if err := verifyWindowsDirectoryPath(root); err != nil {
+		return "", fmt.Errorf("fixed system temp directory %q is unsafe or unavailable (%w); repair it rather than using TMP/TEMP or a config/home directory", root, err)
+	}
+	return root, nil
+}
+
+func verifyWindowsDirectoryPath(path string) error {
+	if !filepath.IsAbs(path) {
+		return fmt.Errorf("path is not absolute")
+	}
+	clean := filepath.Clean(path)
+	volume := filepath.VolumeName(clean)
+	current := volume + string(filepath.Separator)
+	remainder := strings.TrimLeft(strings.TrimPrefix(clean, volume), `\\/`)
+	for _, part := range strings.FieldsFunc(remainder, func(r rune) bool { return r == '\\' || r == '/' }) {
+		current = filepath.Join(current, part)
+		info, err := os.Lstat(current)
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%q is a reparse point or symlink", current)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("%q is not a directory", current)
+		}
+	}
+	return nil
+}
 
 func verifyLoginLockDirectoryOwner(path string, _ os.FileInfo, userID string) error {
 	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)

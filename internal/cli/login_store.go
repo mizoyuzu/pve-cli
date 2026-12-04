@@ -33,6 +33,12 @@ var storeLoginCredential = keyring.Set
 // directory without changing the process-wide OS account.
 var currentLoginOSUser = user.Current
 
+// loginCredentialProcessGate prevents same-process lock attempts from opening
+// and closing multiple descriptors for the same inode on fcntl-based systems.
+// POSIX record locks belong to the process and closing any descriptor for the
+// inode can release them, even when another descriptor acquired the lock.
+var loginCredentialProcessGate = make(chan struct{}, 1)
+
 // commitLoginProfile serializes generated keyring credential allocation and the
 // config commit across all pc processes for this OS user, even when they use
 // different config files. The lock also covers rollback and high-water updates.
@@ -113,22 +119,28 @@ func withLoginCredentialLock(fn func() error) (retErr error) {
 }
 
 func withLoginCredentialLockTimeout(timeout time.Duration, fn func() error) (retErr error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	if err := acquireLoginCredentialProcessGate(ctx); err != nil {
+		return loginCredentialLockTimeoutOrError(timeout, err)
+	}
+	defer releaseLoginCredentialProcessGate()
+
 	lockPath, err := loginCredentialLockPath()
 	if err != nil {
 		return err
 	}
 	lock := flock.New(lockPath)
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
 	acquired, err := lock.TryLockContext(ctx, loginCredentialLockRetry)
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
-			return fmt.Errorf("timed out after %s waiting for the busy shared login/config lock; another login or config edit may be in progress, retry the command", timeout)
-		}
-		return fmt.Errorf("acquire shared login/config lock: %w", err)
+		return loginCredentialLockTimeoutOrError(timeout, err)
 	}
 	if !acquired {
-		return fmt.Errorf("timed out after %s waiting for the busy shared login/config lock; another login or config edit may be in progress, retry the command", timeout)
+		return loginCredentialLockTimeoutOrError(timeout, context.DeadlineExceeded)
+	}
+	if err := ctx.Err(); err != nil {
+		_ = lock.Unlock()
+		return loginCredentialLockTimeoutOrError(timeout, err)
 	}
 	defer func() {
 		if err := lock.Unlock(); retErr == nil && err != nil {
@@ -138,25 +150,59 @@ func withLoginCredentialLockTimeout(timeout time.Duration, fn func() error) (ret
 	return fn()
 }
 
+func acquireLoginCredentialProcessGate(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case loginCredentialProcessGate <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-loginCredentialProcessGate
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func releaseLoginCredentialProcessGate() {
+	<-loginCredentialProcessGate
+}
+
+func loginCredentialLockTimeoutOrError(timeout time.Duration, err error) error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("timed out after %s waiting for the busy shared login/config lock; another login or config edit may be in progress, retry the command", timeout)
+	}
+	return fmt.Errorf("acquire shared login/config lock: %w", err)
+}
+
 func loginCredentialLockPath() (string, error) {
 	current, err := currentLoginOSUser()
 	if err != nil {
 		return "", fmt.Errorf("identify OS user for login lock: %w", err)
 	}
-	return loginCredentialLockPathFor(current, os.TempDir())
-}
-
-func loginCredentialLockPathFor(current *user.User, tempDir string) (string, error) {
 	if current == nil || strings.TrimSpace(current.Uid) == "" {
 		return "", fmt.Errorf("identify OS user for login lock: stable user ID is unavailable")
 	}
-	if !filepath.IsAbs(tempDir) {
-		return "", fmt.Errorf("locate absolute system temp directory for login lock")
+	root, err := loginCredentialSystemLockRoot(current)
+	if err != nil {
+		return "", fmt.Errorf("locate a safe, stable login lock directory: %w", err)
 	}
-	// The UID (or platform user SID) keeps the path shared by processes using
-	// the same OS keyring without requiring the account home to be writable.
-	userHash := sha256.Sum256([]byte(current.Uid))
-	lockDir := filepath.Join(tempDir, "pve-cli-auth-lock-"+hex.EncodeToString(userHash[:]))
+	return loginCredentialLockPathFor(current, root)
+}
+
+func loginCredentialLockPathFor(current *user.User, rootDir string) (string, error) {
+	if current == nil || strings.TrimSpace(current.Uid) == "" {
+		return "", fmt.Errorf("identify OS user for login lock: stable user ID is unavailable")
+	}
+	if !filepath.IsAbs(rootDir) {
+		return "", fmt.Errorf("locate absolute system lock directory for login lock")
+	}
+	// The UID (or platform user SID) isolates the lock within a shared system
+	// temp root. The selected root is stable across processes and independent of
+	// TMPDIR, config overrides, and the account home.
+	lockDir := filepath.Join(rootDir, loginCredentialLockDirectoryName(current.Uid))
 	if err := os.Mkdir(lockDir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
 		return "", fmt.Errorf("create login lock directory: %w", err)
 	}
@@ -174,4 +220,9 @@ func loginCredentialLockPathFor(current *user.User, tempDir string) (string, err
 		return "", fmt.Errorf("secure login lock directory: %w", err)
 	}
 	return filepath.Join(lockDir, "auth-login.lock"), nil
+}
+
+func loginCredentialLockDirectoryName(userID string) string {
+	userHash := sha256.Sum256([]byte(userID))
+	return "pve-cli-auth-lock-" + hex.EncodeToString(userHash[:])
 }

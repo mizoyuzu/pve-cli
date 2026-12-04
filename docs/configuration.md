@@ -185,15 +185,31 @@ login is interrupted after writing the credential but before saving the config,
 that generation may remain orphaned and later logins skip it rather than
 overwriting it. Failed config saves remove only the newly staged account.
 Login commits and config read-modify-write commands use a per-user OS advisory
-lock in a private system-temp namespace keyed by the stable OS user ID, at
-`pve-cli-auth-lock-<user-id-hash>/auth-login.lock`. It is independent of the
-account home, XDG config home, and config-file path, and is held through keyring
-writes, config saves, rollback, and the high-water update. Lock acquisition is
-bounded to 30 seconds; if another login/config edit still holds it, the command
-asks you to retry. This prevents conflicting edits only among current `pc`
-writers that honor the lock; older binaries and external whole-file editors do
-not participate and can still overwrite newer config, including restoring
-removed headers.
+lock in a private directory named
+`pve-cli-auth-lock-<user-id-hash>/auth-login.lock`. Linux prefers the
+system-managed `/run/user/<uid>` directory when it is present and has the
+expected owner and private permissions. Otherwise, `pc` uses a fixed OS system
+temporary directory (`/tmp` on most Unix systems, `/private/tmp` on macOS, and
+the system Windows `Temp` directory); it never uses `TMPDIR`/`TMP`/`TEMP` to
+choose the lock root. The lock is independent of the account home, XDG config
+home, and config-file path, and is held through keyring writes, config saves,
+rollback, and the high-water update. On Linux, an absent runtime directory uses
+the fixed temp root; a present but unsafe runtime directory causes a fail-closed
+error. Same-process transactions are also gated
+before opening the OS lock, which is necessary for process-associated `fcntl`
+locks. Lock acquisition is bounded to 30 seconds; if another login/config edit
+still holds it, the command asks you to retry.
+
+The lock directory is created with private permissions and its OS owner is
+verified. On systems using a shared sticky temporary directory, another local
+user can pre-create the predictable per-user directory name first and cause a
+fail-closed denial of login/config writes; `pc` will not follow a symlink or
+accept a directory owned by another user, nor silently switch to a different
+lock path. Prefer a correctly configured system runtime directory where
+available. This prevents conflicting edits only among current `pc` writers
+that honor the lock; older binaries and external whole-file editors do not
+participate and can still overwrite newer config, including restoring removed
+headers.
 
 ### API token (recommended)
 
