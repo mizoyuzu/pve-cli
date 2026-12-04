@@ -3,6 +3,7 @@ package auth
 import (
 	"encoding/json"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -60,15 +61,15 @@ type KeyringTicketCache struct {
 
 // NewKeyringTicketCache returns the cache entry for user@server on provider
 // ("" means pve) under service. When a route fingerprint is provided, it is
-// appended as "#headers=<fingerprint>" so tickets are isolated by routing
-// headers; with no fingerprint the legacy key format is retained.
+// stored in a distinct namespace so it cannot collide with a server URL;
+// with no fingerprint the legacy key format is retained.
 func NewKeyringTicketCache(service, provider, server, user string, route ...string) *KeyringTicketCache {
 	if provider == "" {
 		provider = "pve"
 	}
 	key := "ticket:" + provider + ":" + user + "@" + strings.TrimRight(server, "/")
 	if len(route) > 0 && route[0] != "" {
-		key += "#headers=" + route[0]
+		key = "ticket-headers:" + strconv.Itoa(len(route[0])) + ":" + route[0] + ":" + provider + ":" + user + "@" + strings.TrimRight(server, "/")
 	}
 	return &KeyringTicketCache{Service: service, Key: key}
 }

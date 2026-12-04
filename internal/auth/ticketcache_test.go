@@ -1,7 +1,6 @@
 package auth
 
 import (
-	"strings"
 	"testing"
 
 	"github.com/zalando/go-keyring"
@@ -26,8 +25,26 @@ func TestKeyringTicketCacheKeyIncludesOptionalRouteFingerprint(t *testing.T) {
 	}
 	keyA := NewKeyringTicketCache("svc", "pve", "https://h", "u@pam", "route-a").Key
 	keyB := NewKeyringTicketCache("svc", "pve", "https://h", "u@pam", "route-b").Key
-	if keyA == keyB || !strings.HasSuffix(keyA, "#headers=route-a") {
+	if keyA == keyB || keyA != "ticket-headers:7:route-a:pve:u@pam@https://h" {
 		t.Errorf("route-specific keys = %q and %q", keyA, keyB)
+	}
+}
+
+func TestKeyringTicketCacheRoutedKeyCannotCollideWithHeaderlessServerFragment(t *testing.T) {
+	headerless := NewKeyringTicketCache("svc", "pve", "https://h#headers=route-a", "u@pam")
+	routed := NewKeyringTicketCache("svc", "pve", "https://h", "u@pam", "route-a")
+	if headerless.Key == routed.Key {
+		t.Fatalf("headerless and routed keys collide: %q", headerless.Key)
+	}
+
+	keyring.MockInit()
+	headerless.Save(CachedTicket{User: "u@pam", Ticket: "headerless"})
+	routed.Save(CachedTicket{User: "u@pam", Ticket: "routed"})
+	if got, ok := headerless.Load(); !ok || got.Ticket != "headerless" {
+		t.Errorf("headerless ticket = %+v, %t", got, ok)
+	}
+	if got, ok := routed.Load(); !ok || got.Ticket != "routed" {
+		t.Errorf("routed ticket = %+v, %t", got, ok)
 	}
 }
 

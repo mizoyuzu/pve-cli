@@ -35,6 +35,99 @@ func TestConfigSetGetRoundTrip(t *testing.T) {
 	}
 }
 
+func TestWarnProfileHeadersSkippedSanitizesEndpoints(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		headerURL  string
+		targetURL  string
+		want       []string
+		wantLeaked []string
+	}{
+		{
+			name:      "credentials query and fragment are removed",
+			headerURL: "https://old-user:old-pass@old.example/saved/path?token=old-token#old-fragment",
+			targetURL: "https://new-user:new-pass@new.example/api/path?access_token=new-token#new-fragment",
+			want:      []string{"https://old.example/saved/path", "https://new.example/api/path"},
+			wantLeaked: []string{
+				"old-user", "old-pass", "old-token", "old-fragment",
+				"new-user", "new-pass", "new-token", "new-fragment",
+			},
+		},
+		{
+			name:      "ordinary URLs retain host and path",
+			headerURL: "https://saved.example:8443/saved/path",
+			targetURL: "https://target.example:9443/api/path",
+			want:      []string{"https://saved.example:8443/saved/path", "https://target.example:9443/api/path"},
+		},
+		{
+			name:      "unparseable values are not echoed",
+			headerURL: "old endpoint?token=old-secret",
+			targetURL: "new endpoint?access_token=new-secret",
+			want:      []string{"<invalid endpoint>"},
+			wantLeaked: []string{
+				"old endpoint", "old-secret", "new endpoint", "new-secret",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := captureStderr(t, func() {
+				warnProfileHeadersSkipped("lab", tc.headerURL, tc.targetURL)
+			})
+			for _, want := range tc.want {
+				if !strings.Contains(got, want) {
+					t.Errorf("warning %q does not contain %q", got, want)
+				}
+			}
+			for _, secret := range tc.wantLeaked {
+				if strings.Contains(got, secret) {
+					t.Errorf("warning leaked %q: %s", secret, got)
+				}
+			}
+		})
+	}
+}
+
+func TestConfigGetRedactsSensitiveHeadersWithNonStringYAMLKeys(t *testing.T) {
+	path := withTempConfig(t)
+	t.Setenv("PVE_CLI_PROFILE", "")
+	t.Setenv("PVE_CLI_CONTEXT", "")
+	contents := []byte(`profiles:
+  home:
+    provider: pve
+    server: https://pve.example:8006
+    headers:
+      123: route
+      X-API-Key: confidential
+`)
+	if err := os.WriteFile(path, contents, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, dotted := range []string{"profiles.home.headers", "profiles.home"} {
+		got, err := runCLI(t, "config", "get", dotted)
+		if err != nil {
+			t.Fatalf("config get %s: %v", dotted, err)
+		}
+		if strings.Contains(got, "confidential") {
+			t.Errorf("config get %s leaked sensitive header value: %s", dotted, got)
+		}
+		if !strings.Contains(got, "***redacted***") {
+			t.Errorf("config get %s = %q, want redaction marker", dotted, got)
+		}
+		if !strings.Contains(got, "123") || !strings.Contains(got, "route") {
+			t.Errorf("config get %s did not preserve the non-string header key/value: %q", dotted, got)
+		}
+	}
+
+	got, err := runCLI(t, "config", "get", "profiles.home.headers.X-API-Key")
+	if err != nil {
+		t.Fatalf("explicit sensitive header leaf read: %v", err)
+	}
+	if strings.TrimSpace(got) != "confidential" {
+		t.Errorf("explicit sensitive header leaf = %q, want confidential", got)
+	}
+}
+
 func TestConfigSetServerClearsHeadersAndWarns(t *testing.T) {
 	path := withTempConfig(t)
 	if err := config.Save(path, &config.File{
@@ -178,9 +271,10 @@ func TestAuthLoginWritesProfileAndKeyring(t *testing.T) {
 
 func TestNextLoginKeyringAccountUsesNextUnreferencedGeneration(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		profiles map[string]config.Profile
-		want     string
+		name         string
+		profiles     map[string]config.Profile
+		keyringFloor string
+		want         string
 	}{
 		{name: "no current reference", profiles: map[string]config.Profile{}, want: "lab:1"},
 		{name: "next generation", profiles: map[string]config.Profile{
@@ -196,13 +290,65 @@ func TestNextLoginKeyringAccountUsesNextUnreferencedGeneration(t *testing.T) {
 			"lab":   {Auth: config.AuthConfig{SecretRef: "keyring://pve-cli/lab:4"}},
 			"other": {Auth: config.AuthConfig{SecretRef: "keyring://pve-cli/lab:5"}},
 		}, want: "lab:6"},
+		{name: "keyring floor above config reference wins", profiles: map[string]config.Profile{
+			"lab": {Auth: config.AuthConfig{SecretRef: "keyring://pve-cli/lab:4"}},
+		}, keyringFloor: "8", want: "lab:9"},
+		{name: "config reference above keyring floor wins", profiles: map[string]config.Profile{
+			"lab": {Auth: config.AuthConfig{SecretRef: "keyring://pve-cli/lab:4"}},
+		}, keyringFloor: "2", want: "lab:5"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &config.File{Profiles: tc.profiles}
-			if got := nextLoginKeyringAccount(f, "lab"); got != tc.want {
+			if got := nextLoginKeyringAccount(f, "lab", tc.keyringFloor); got != tc.want {
 				t.Errorf("nextLoginKeyringAccount() = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestAuthLoginGenerationSurvivesRestoringOlderConfig(t *testing.T) {
+	keyring.MockInit()
+	path := withTempConfig(t)
+	login := func(secret string) {
+		t.Helper()
+		if _, err := runCLI(t, "auth", "login", "https://pve1:8006", "--token-id", "svc@pve!cli",
+			"--token-secret", secret, "--profile", "lab", "--fingerprint", "sha256:AB"); err != nil {
+			t.Fatalf("auth login: %v", err)
+		}
+	}
+	ref := func(want string) {
+		t.Helper()
+		f, err := config.Load(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := f.Profiles["lab"].Auth.SecretRef; got != "keyring://pve-cli/"+want {
+			t.Fatalf("secret_ref = %q, want keyring://pve-cli/%s", got, want)
+		}
+	}
+
+	login("credential-1")
+	ref("lab:1")
+	backup, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	login("credential-2")
+	ref("lab:2")
+	if got, err := keyring.Get(keyringService, "lab:2"); err != nil || got != "credential-2" {
+		t.Fatalf("second credential = %q, %v; want credential-2", got, err)
+	}
+
+	if err := os.WriteFile(path, backup, 0o600); err != nil {
+		t.Fatalf("restore first config: %v", err)
+	}
+	login("credential-3")
+	ref("lab:3")
+	if got, err := keyring.Get(keyringService, "lab:2"); err != nil || got != "credential-2" {
+		t.Errorf("restored-config login overwrote lab:2 credential: %q, %v", got, err)
+	}
+	if got, err := keyring.Get(keyringService, "lab:3"); err != nil || got != "credential-3" {
+		t.Errorf("third credential = %q, %v; want credential-3", got, err)
 	}
 }
 

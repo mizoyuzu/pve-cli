@@ -230,6 +230,82 @@ func TestResolveSkipsProfileHeadersWhenProviderOverrideChangesEndpoint(t *testin
 	}
 }
 
+func TestResolveSkippedHeaderWarningSanitizesEndpoints(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		profileURL  string
+		targetURL   string
+		wantProfile string
+		wantTarget  string
+		wantLeaked  []string
+	}{
+		{
+			name:        "credentials query and fragment are removed",
+			profileURL:  "https://old-user:old-pass@old.example/saved/path?token=old-token#old-fragment",
+			targetURL:   "https://new-user:new-pass@new.example/api/path?access_token=new-token#new-fragment",
+			wantProfile: "https://old.example/saved/path",
+			wantTarget:  "https://new.example/api/path",
+			wantLeaked:  []string{"old-user", "old-pass", "old-token", "old-fragment", "new-user", "new-pass", "new-token", "new-fragment"},
+		},
+		{
+			name:        "ordinary URLs retain host and path",
+			profileURL:  "https://saved.example:8443/saved/path",
+			targetURL:   "https://target.example:9443/api/path",
+			wantProfile: "https://saved.example:8443/saved/path",
+			wantTarget:  "https://target.example:9443/api/path",
+		},
+		{
+			name:        "unparseable values are not echoed",
+			profileURL:  "old endpoint?token=old-secret",
+			targetURL:   "new endpoint?access_token=new-secret",
+			wantProfile: "<invalid endpoint>",
+			wantTarget:  "<invalid endpoint>",
+			wantLeaked:  []string{"old endpoint", "old-secret", "new endpoint", "new-secret"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("PVE_CLI_HEADERS", "")
+			t.Setenv("PVE_CLI_SERVER", tc.targetURL)
+			t.Setenv("PVE_CLI_PROFILE", "")
+			t.Setenv("PVE_CLI_CONTEXT", "")
+			f := baseFile()
+			profile := f.Profiles["homelab"]
+			profile.Server = tc.profileURL
+			profile.HeadersServer = tc.profileURL
+			profile.Headers = Headers{"X-Saved": "route"}
+			profile.Auth.Secret = ""
+			f.Profiles["homelab"] = profile
+
+			var warning bytes.Buffer
+			if _, err := Resolve(f, Overrides{Warn: &warning}); err != nil {
+				t.Fatal(err)
+			}
+			got := warning.String()
+			for _, want := range []string{tc.wantProfile, tc.wantTarget} {
+				if !strings.Contains(got, want) {
+					t.Errorf("warning %q does not contain sanitized endpoint %q", got, want)
+				}
+			}
+			for _, secret := range tc.wantLeaked {
+				if strings.Contains(got, secret) {
+					t.Errorf("warning leaked %q: %s", secret, got)
+				}
+			}
+		})
+	}
+}
+
+func TestSanitizeEndpointEmptyAndInvalidValues(t *testing.T) {
+	if got := SanitizeEndpoint(""); got != "" {
+		t.Errorf("SanitizeEndpoint(empty) = %q, want empty", got)
+	}
+	for _, input := range []string{"not a URL", "//host/path", "https:///path"} {
+		if got := SanitizeEndpoint(input); got != "<invalid endpoint>" {
+			t.Errorf("SanitizeEndpoint(%q) = %q, want fixed placeholder", input, got)
+		}
+	}
+}
+
 func TestResolveProfileHeadersUseIndependentEndpointBinding(t *testing.T) {
 	t.Setenv("PVE_CLI_HEADERS", "")
 	for _, tc := range []struct {

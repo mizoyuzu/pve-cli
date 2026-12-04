@@ -38,14 +38,22 @@ func GetValue(path, dotted string) (string, error) {
 	keys := strings.Split(dotted, ".")
 	var cur any = m
 	for _, k := range keys {
-		node, ok := cur.(map[string]any)
+		var (
+			next any
+			ok   bool
+		)
+		switch node := cur.(type) {
+		case map[string]any:
+			next, ok = node[k]
+		case map[any]any:
+			next, ok = node[k]
+		default:
+			return "", fmt.Errorf("key %q not found", dotted)
+		}
 		if !ok {
 			return "", fmt.Errorf("key %q not found", dotted)
 		}
-		cur, ok = node[k]
-		if !ok {
-			return "", fmt.Errorf("key %q not found", dotted)
-		}
+		cur = next
 	}
 	if isAggregateValue(cur) {
 		if strings.EqualFold(keys[len(keys)-1], "headers") {
@@ -146,7 +154,7 @@ func hasConfiguredHeaders(value any) bool {
 
 func isAggregateValue(value any) bool {
 	switch value.(type) {
-	case map[string]any, []any:
+	case map[string]any, map[any]any, []any:
 		return true
 	default:
 		return false
@@ -168,6 +176,20 @@ func redactAggregateValue(value any) any {
 			}
 		}
 		return redacted
+	case map[any]any:
+		redacted := make(map[any]any, len(aggregate))
+		for key, child := range aggregate {
+			name, isString := key.(string)
+			switch {
+			case isString && strings.EqualFold(name, "secret") && hasSecretValue(child):
+				redacted[key] = "***redacted***"
+			case isString && strings.EqualFold(name, "headers"):
+				redacted[key] = redactHeaderValues(child)
+			default:
+				redacted[key] = redactAggregateValue(child)
+			}
+		}
+		return redacted
 	case []any:
 		redacted := make([]any, len(aggregate))
 		for i, child := range aggregate {
@@ -180,7 +202,8 @@ func redactAggregateValue(value any) any {
 }
 
 func redactHeaderValues(value any) any {
-	if headers, ok := value.(map[string]any); ok {
+	switch headers := value.(type) {
+	case map[string]any:
 		redacted := make(map[string]any, len(headers))
 		for name, headerValue := range headers {
 			if SensitiveHeaderName(name) {
@@ -190,8 +213,20 @@ func redactHeaderValues(value any) any {
 			}
 		}
 		return redacted
+	case map[any]any:
+		redacted := make(map[any]any, len(headers))
+		for key, headerValue := range headers {
+			name, isString := key.(string)
+			if isString && SensitiveHeaderName(name) {
+				redacted[key] = "***redacted***"
+			} else {
+				redacted[key] = redactAggregateValue(headerValue)
+			}
+		}
+		return redacted
+	default:
+		return redactAggregateValue(value)
 	}
-	return redactAggregateValue(value)
 }
 
 func hasSecretValue(value any) bool {

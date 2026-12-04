@@ -257,6 +257,26 @@ func NormalizeEndpoint(provider, server string) (string, bool) {
 	return normalizeServer(provider, server)
 }
 
+// SanitizeEndpoint returns a safe display form of an endpoint URL. It keeps
+// only the scheme, host, port, and path so diagnostics never expose userinfo,
+// query parameters, or fragments. Invalid or non-absolute values are replaced
+// with a fixed placeholder rather than echoed.
+func SanitizeEndpoint(server string) string {
+	if server == "" {
+		return ""
+	}
+	u, err := url.Parse(server)
+	if err != nil || !u.IsAbs() || u.Scheme == "" || u.Host == "" || u.Hostname() == "" {
+		return "<invalid endpoint>"
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.ForceQuery = false
+	u.Fragment = ""
+	u.RawFragment = ""
+	return u.String()
+}
+
 // HeadersMatch reports whether profile's persisted headers are bound to the
 // effective endpoint. HeadersServer is authoritative when present; older
 // profiles without it retain the historical binding to Server.
@@ -357,7 +377,7 @@ func warnProfileHeadersSkipped(w io.Writer, profile, headersServer, effectiveSer
 	if w == nil {
 		w = os.Stderr
 	}
-	fmt.Fprintf(w, "[pc] warning: saved headers for profile %q were not sent because the effective server %q differs from the endpoint %q headers were saved for; use --header/PVE_CLI_HEADERS or re-run `pc config header set` to bind headers to this server\n", profile, effectiveServer, headersServer)
+	fmt.Fprintf(w, "[pc] warning: saved headers for profile %q were not sent because the effective server %q differs from the endpoint %q headers were saved for; use --header/PVE_CLI_HEADERS or re-run `pc config header set` to bind headers to this server\n", profile, SanitizeEndpoint(effectiveServer), SanitizeEndpoint(headersServer))
 }
 
 // WithDefaultPort fills in PBS's API port (8007) when a pbs server URL names no

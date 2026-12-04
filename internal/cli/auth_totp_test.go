@@ -461,10 +461,12 @@ func TestAuthLoginReloadsHeadersBeforeSaving(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
 		removeHeader  bool
+		rebindSkipped bool
 		wantRouteWarn bool
 	}{
 		{name: "changed route warns", removeHeader: true, wantRouteWarn: true},
 		{name: "unchanged route is quiet"},
+		{name: "rebound skipped route warns", rebindSkipped: true, wantRouteWarn: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			totpEnv(t)
@@ -473,13 +475,13 @@ func TestAuthLoginReloadsHeadersBeforeSaving(t *testing.T) {
 			entered, release := make(chan struct{}), make(chan struct{})
 			var mu sync.Mutex
 			requests := 0
-			var gotHeader string
+			var gotHeaders []string
 			mux := http.NewServeMux()
 			mux.HandleFunc("/api2/json/access/ticket", func(w http.ResponseWriter, r *http.Request) {
 				mu.Lock()
 				requests++
 				request := requests
-				gotHeader = r.Header.Get("X-Login-Route")
+				gotHeaders = append(gotHeaders, r.Header.Get("X-Login-Route"))
 				mu.Unlock()
 				if request == 1 {
 					close(entered)
@@ -497,14 +499,19 @@ func TestAuthLoginReloadsHeadersBeforeSaving(t *testing.T) {
 				ts.Close()
 			})
 			path := config.DefaultPath()
+			headersServer := ""
+			if tc.rebindSkipped {
+				headersServer = "https://other-gateway.example:8006"
+			}
 			if err := config.Save(path, &config.File{
 				CurrentContext: "tfa",
 				Contexts:       map[string]config.Context{"tfa": {Profile: "tfa"}},
 				Profiles: map[string]config.Profile{
 					"tfa": {
 						Provider: "pve", Server: ts.URL,
-						Auth:    config.AuthConfig{Type: "ticket", User: totpUser},
-						Headers: config.Headers{"X-Login-Route": "remove-me"},
+						Auth:          config.AuthConfig{Type: "ticket", User: totpUser},
+						Headers:       config.Headers{"X-Login-Route": "remove-me"},
+						HeadersServer: headersServer,
 					},
 				},
 			}); err != nil {
@@ -530,13 +537,18 @@ func TestAuthLoginReloadsHeadersBeforeSaving(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("ticket verification did not reach the server")
 			}
-			if tc.removeHeader {
+			if tc.removeHeader || tc.rebindSkipped {
 				f, err := config.Load(path)
 				if err != nil {
 					t.Fatal(err)
 				}
 				profile := f.Profiles["tfa"]
-				delete(profile.Headers, "X-Login-Route")
+				if tc.removeHeader {
+					delete(profile.Headers, "X-Login-Route")
+				}
+				if tc.rebindSkipped {
+					profile.HeadersServer = normalizedHeaderEndpoint("pve", ts.URL)
+				}
 				f.Profiles["tfa"] = profile
 				if err := config.Save(path, f); err != nil {
 					t.Fatal(err)
@@ -548,10 +560,19 @@ func TestAuthLoginReloadsHeadersBeforeSaving(t *testing.T) {
 				t.Fatalf("auth login: %v (stderr %q)", result.err, result.stderr)
 			}
 			mu.Lock()
-			verifiedHeader := gotHeader
+			verifiedHeaders := append([]string(nil), gotHeaders...)
 			mu.Unlock()
-			if verifiedHeader != "remove-me" {
-				t.Errorf("verification request header = %q, want snapshot value remove-me", verifiedHeader)
+			wantVerifiedHeader := "remove-me"
+			if tc.rebindSkipped {
+				wantVerifiedHeader = ""
+			}
+			if len(verifiedHeaders) != 2 {
+				t.Errorf("verification request count = %d, want 2", len(verifiedHeaders))
+			}
+			for i, verifiedHeader := range verifiedHeaders {
+				if verifiedHeader != wantVerifiedHeader {
+					t.Errorf("verification request %d header = %q, want %q", i+1, verifiedHeader, wantVerifiedHeader)
+				}
 			}
 			f, err := config.Load(path)
 			if err != nil {
@@ -560,6 +581,17 @@ func TestAuthLoginReloadsHeadersBeforeSaving(t *testing.T) {
 			if tc.removeHeader {
 				if _, exists := f.Profiles["tfa"].Headers["X-Login-Route"]; exists {
 					t.Errorf("auth login restored a header removed during verification: %#v", f.Profiles["tfa"].Headers)
+				}
+			}
+			if tc.rebindSkipped {
+				if got := f.Profiles["tfa"].Headers["X-Login-Route"]; got != "remove-me" {
+					t.Errorf("reloaded saved header = %q, want remove-me", got)
+				}
+				if !config.HeadersMatch(f.Profiles["tfa"], "pve", ts.URL) {
+					t.Errorf("reloaded headers were not bound to target server: %+v", f.Profiles["tfa"])
+				}
+				if !strings.Contains(result.stderr, "saved headers for profile \"tfa\" were not sent") {
+					t.Errorf("missing initial skipped-header warning: %q", result.stderr)
 				}
 			}
 			hasRouteWarning := strings.Contains(result.stderr, "saved header route changed during login")
