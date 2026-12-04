@@ -392,39 +392,158 @@ func TestLoginCredentialLockPathIgnoresXDGAndConfigOverrides(t *testing.T) {
 func TestLoginCredentialLockIsSharedAcrossProcessesAndTMPDIRValues(t *testing.T) {
 	const probeEnv = "PC_LOGIN_LOCK_PROBE"
 	if os.Getenv(probeEnv) == "1" {
-		lockPath, err := loginCredentialLockPath()
-		if err != nil {
-			t.Fatal(err)
-		}
-		probe := flock.New(lockPath)
-		acquired, err := probe.TryLock()
-		if err != nil {
-			t.Fatalf("probe shared login lock: %v", err)
-		}
-		if acquired {
-			_ = probe.Unlock()
-			t.Fatal("child process acquired the login lock held by the parent")
+		err := withLoginCredentialLockTimeout(100*time.Millisecond, func() error { return nil })
+		if err == nil || !strings.Contains(err.Error(), "busy shared login/config lock") {
+			t.Fatalf("child process did not wait on the parent's complete lock set: %v", err)
 		}
 		return
 	}
 
 	firstTemp, secondTemp := t.TempDir(), t.TempDir()
 	setLoginLockTempEnv(t, firstTemp)
-	lockPath, err := loginCredentialLockPath()
+	paths, err := loginCredentialLockPaths()
 	if err != nil {
 		t.Fatal(err)
 	}
-	held := flock.New(lockPath)
-	acquired, err := held.TryLock()
-	if err != nil || !acquired {
-		t.Fatalf("hold parent login lock: acquired=%t err=%v", acquired, err)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- withLoginCredentialLockPathsTimeout(paths, time.Second, func() error {
+			close(entered)
+			<-release
+			return nil
+		})
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("parent did not acquire the complete login lock set")
 	}
-	defer held.Unlock()
 
 	cmd := exec.Command(os.Args[0], "-test.run=^TestLoginCredentialLockIsSharedAcrossProcessesAndTMPDIRValues$")
 	cmd.Env = loginLockProbeEnv(os.Environ(), secondTemp, probeEnv)
-	if output, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("child login-lock probe failed: %v\n%s", err, output)
+	output, childErr := cmd.CombinedOutput()
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("parent lock transaction: %v", err)
+	}
+	if childErr != nil {
+		t.Fatalf("child login-lock probe failed: %v\n%s", childErr, output)
+	}
+}
+
+func TestLoginCredentialLockFallsBackFromForeignOwnedCandidateAndKeepsSharedPath(t *testing.T) {
+	current, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstRoot, fallbackRoot := t.TempDir(), t.TempDir()
+	firstDir := filepath.Join(firstRoot, loginCredentialLockDirectoryName(current.Uid))
+	if err := os.Mkdir(firstDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	originalOwnerCheck := loginCredentialLockDirectoryOwnerCheck
+	loginCredentialLockDirectoryOwnerCheck = func(path string, info os.FileInfo, userID string) error {
+		if path == firstDir {
+			return errors.New("directory is owned by a different OS user")
+		}
+		return originalOwnerCheck(path, info, userID)
+	}
+	t.Cleanup(func() { loginCredentialLockDirectoryOwnerCheck = originalOwnerCheck })
+	if _, err := loginCredentialLockPathsFor(current, []string{firstRoot}); err == nil || !strings.Contains(err.Error(), firstDir) || !strings.Contains(err.Error(), "administrator") {
+		t.Fatalf("all-blocked candidate error = %v, want blocked path and administrator recovery guidance", err)
+	}
+
+	pathsWithBlockedFirst, err := loginCredentialLockPathsFor(current, []string{firstRoot, fallbackRoot})
+	if err != nil {
+		t.Fatalf("select safe fallback after foreign-owned first candidate: %v", err)
+	}
+	wantFallback := filepath.Join(fallbackRoot, loginCredentialLockDirectoryName(current.Uid), "auth-login.lock")
+	if len(pathsWithBlockedFirst) != 1 || pathsWithBlockedFirst[0] != wantFallback {
+		t.Fatalf("paths with blocked first candidate = %q, want only fallback %q", pathsWithBlockedFirst, wantFallback)
+	}
+
+	loginCredentialLockDirectoryOwnerCheck = originalOwnerCheck
+	pathsAfterFirstBecomesSafe, err := loginCredentialLockPathsFor(current, []string{firstRoot, fallbackRoot})
+	if err != nil {
+		t.Fatalf("select paths after first candidate becomes safe: %v", err)
+	}
+	if len(pathsAfterFirstBecomesSafe) != 2 || pathsAfterFirstBecomesSafe[0] != filepath.Join(firstDir, "auth-login.lock") || pathsAfterFirstBecomesSafe[1] != wantFallback {
+		t.Fatalf("ordered paths after first candidate becomes safe = %q, want first then fallback", pathsAfterFirstBecomesSafe)
+	}
+	if pathsWithBlockedFirst[0] != pathsAfterFirstBecomesSafe[1] {
+		t.Fatalf("path set change dropped the shared fallback lock: before=%q after=%q", pathsWithBlockedFirst, pathsAfterFirstBecomesSafe)
+	}
+}
+
+func TestLoginCredentialLockCandidateSetIsSharedAcrossProcesses(t *testing.T) {
+	const (
+		probeEnv = "PC_LOGIN_LOCK_CANDIDATES_PROBE"
+		rootsEnv = "PC_LOGIN_LOCK_CANDIDATE_ROOTS"
+	)
+	if os.Getenv(probeEnv) == "1" {
+		current, err := user.Current()
+		if err != nil {
+			t.Fatal(err)
+		}
+		paths, err := loginCredentialLockPathsFor(current, filepath.SplitList(os.Getenv(rootsEnv)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = withLoginCredentialLockPathsTimeout(paths, 100*time.Millisecond, func() error { return nil })
+		if err == nil || !strings.Contains(err.Error(), "busy shared login/config lock") {
+			t.Fatalf("child process did not wait on the same candidate/fallback set: %v", err)
+		}
+		return
+	}
+
+	current, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := []string{t.TempDir(), t.TempDir()}
+	paths, err := loginCredentialLockPathsFor(current, roots)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseLocks := func() { releaseOnce.Do(func() { close(release) }) }
+	done := make(chan error, 1)
+	go func() {
+		done <- withLoginCredentialLockPathsTimeout(paths, time.Second, func() error {
+			close(entered)
+			<-release
+			return nil
+		})
+	}()
+	finished := false
+	t.Cleanup(func() {
+		releaseLocks()
+		if !finished {
+			<-done
+		}
+	})
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("parent did not acquire both candidate/fallback locks")
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestLoginCredentialLockCandidateSetIsSharedAcrossProcesses$")
+	cmd.Env = append(os.Environ(), probeEnv+"=1", rootsEnv+"="+strings.Join(roots, string(os.PathListSeparator)))
+	output, childErr := cmd.CombinedOutput()
+	releaseLocks()
+	if err := <-done; err != nil {
+		finished = true
+		t.Fatalf("parent lock transaction: %v", err)
+	}
+	finished = true
+	if childErr != nil {
+		t.Fatalf("child candidate/fallback lock probe failed: %v\n%s", childErr, output)
 	}
 }
 
@@ -612,6 +731,72 @@ func TestLoginCredentialProcessGateWaitIsBounded(t *testing.T) {
 	close(release)
 	if err := <-firstDone; err != nil {
 		t.Fatalf("first process-local lock transaction: %v", err)
+	}
+}
+
+func TestLoginCredentialUnlockFailureDoesNotFailCommittedConfig(t *testing.T) {
+	keyring.MockInit()
+	t.Cleanup(keyring.MockInit)
+	path := withTempConfig(t)
+	originalUnlock := unlockLoginCredentialFileLock
+	simulatedUnlockErr := errors.New("simulated unlock failure")
+	unlockLoginCredentialFileLock = func(lock *flock.Flock) error {
+		if err := lock.Unlock(); err != nil {
+			return err
+		}
+		return simulatedUnlockErr
+	}
+	t.Cleanup(func() { unlockLoginCredentialFileLock = originalUnlock })
+
+	saveSucceeded := false
+	var commitErr error
+	warning := captureStderr(t, func() {
+		commitErr = commitLoginProfileWithSave(
+			path,
+			"unlock-warning",
+			"test-secret",
+			config.AuthConfig{Type: "token", TokenID: "svc@pve!cli"},
+			func(f *config.File, auth config.AuthConfig) {
+				f.Profiles["unlock-warning"] = config.Profile{Provider: "pve", Server: "https://pve.example:8006", Auth: auth}
+				f.Contexts["unlock-warning"] = config.Context{Profile: "unlock-warning"}
+				f.CurrentContext = "unlock-warning"
+			},
+			func(path string, f *config.File) error {
+				if err := config.Save(path, f); err != nil {
+					return err
+				}
+				saveSucceeded = true
+				return nil
+			},
+		)
+	})
+	if !saveSucceeded {
+		t.Fatal("test config save did not succeed")
+	}
+	if commitErr != nil {
+		t.Fatalf("successful config commit returned unlock failure: %v", commitErr)
+	}
+	if !strings.Contains(warning, "warning: could not release shared login/config lock") || !strings.Contains(warning, simulatedUnlockErr.Error()) {
+		t.Fatalf("unlock failure warning = %q, want stderr warning with simulated error", warning)
+	}
+	f, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("load committed config: %v", err)
+	}
+	if f.Profiles["unlock-warning"].Server != "https://pve.example:8006" {
+		t.Fatalf("successful config save was not preserved: %+v", f.Profiles["unlock-warning"])
+	}
+
+	primaryErr := errors.New("primary transaction failure")
+	var transactionErr error
+	primaryWarning := captureStderr(t, func() {
+		transactionErr = withLoginCredentialLockTimeout(time.Second, func() error { return primaryErr })
+	})
+	if !errors.Is(transactionErr, primaryErr) {
+		t.Fatalf("unlock failure replaced primary transaction error: %v", transactionErr)
+	}
+	if !strings.Contains(primaryWarning, simulatedUnlockErr.Error()) {
+		t.Fatalf("primary-error unlock warning = %q, want simulated unlock warning", primaryWarning)
 	}
 }
 

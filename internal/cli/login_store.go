@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -32,6 +33,14 @@ var storeLoginCredential = keyring.Set
 // currentLoginOSUser is replaced in tests to simulate an unavailable home
 // directory without changing the process-wide OS account.
 var currentLoginOSUser = user.Current
+
+// loginCredentialLockDirectoryOwnerCheck is a test seam for simulating a
+// foreign-owned per-user lock directory while exercising fallback selection.
+var loginCredentialLockDirectoryOwnerCheck = verifyLoginLockDirectoryOwner
+
+// unlockLoginCredentialFileLock is a test seam for verifying that a failed
+// unlock is reported without changing a committed transaction's result.
+var unlockLoginCredentialFileLock = func(lock *flock.Flock) error { return lock.Unlock() }
 
 // loginCredentialProcessGate prevents same-process lock attempts from opening
 // and closing multiple descriptors for the same inode on fcntl-based systems.
@@ -119,6 +128,14 @@ func withLoginCredentialLock(fn func() error) (retErr error) {
 }
 
 func withLoginCredentialLockTimeout(timeout time.Duration, fn func() error) (retErr error) {
+	return withLoginCredentialLockPathLoaderTimeout(timeout, loginCredentialLockPaths, fn)
+}
+
+func withLoginCredentialLockPathsTimeout(paths []string, timeout time.Duration, fn func() error) (retErr error) {
+	return withLoginCredentialLockPathLoaderTimeout(timeout, func() ([]string, error) { return paths, nil }, fn)
+}
+
+func withLoginCredentialLockPathLoaderTimeout(timeout time.Duration, loadPaths func() ([]string, error), fn func() error) (retErr error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	if err := acquireLoginCredentialProcessGate(ctx); err != nil {
@@ -126,28 +143,64 @@ func withLoginCredentialLockTimeout(timeout time.Duration, fn func() error) (ret
 	}
 	defer releaseLoginCredentialProcessGate()
 
-	lockPath, err := loginCredentialLockPath()
+	paths, err := loadPaths()
 	if err != nil {
 		return err
 	}
-	lock := flock.New(lockPath)
-	acquired, err := lock.TryLockContext(ctx, loginCredentialLockRetry)
+	locks, err := acquireLoginCredentialFileLocks(ctx, paths)
 	if err != nil {
 		return loginCredentialLockTimeoutOrError(timeout, err)
 	}
-	if !acquired {
-		return loginCredentialLockTimeoutOrError(timeout, context.DeadlineExceeded)
-	}
 	if err := ctx.Err(); err != nil {
-		_ = lock.Unlock()
+		warnLoginCredentialUnlockFailure(releaseLoginCredentialFileLocks(locks))
 		return loginCredentialLockTimeoutOrError(timeout, err)
 	}
 	defer func() {
-		if err := lock.Unlock(); retErr == nil && err != nil {
-			retErr = fmt.Errorf("release shared login/config lock: %w", err)
-		}
+		warnLoginCredentialUnlockFailure(releaseLoginCredentialFileLocks(locks))
 	}()
 	return fn()
+}
+
+func acquireLoginCredentialFileLocks(ctx context.Context, paths []string) ([]*flock.Flock, error) {
+	locks := make([]*flock.Flock, 0, len(paths))
+	var blocked []string
+	for _, path := range paths {
+		lock := flock.New(path)
+		acquired, err := lock.TryLockContext(ctx, loginCredentialLockRetry)
+		if err != nil {
+			if ctx.Err() != nil {
+				warnLoginCredentialUnlockFailure(releaseLoginCredentialFileLocks(locks))
+				return nil, ctx.Err()
+			}
+			blocked = append(blocked, fmt.Sprintf("%q: %v", path, err))
+			continue
+		}
+		if !acquired {
+			warnLoginCredentialUnlockFailure(releaseLoginCredentialFileLocks(locks))
+			return nil, context.DeadlineExceeded
+		}
+		locks = append(locks, lock)
+	}
+	if len(locks) == 0 {
+		return nil, fmt.Errorf("no safe shared login/config lock could be acquired; blocked lock files: %s; ask an administrator to repair the shared lock roots or remove an untrusted lock path", strings.Join(blocked, "; "))
+	}
+	return locks, nil
+}
+
+func releaseLoginCredentialFileLocks(locks []*flock.Flock) error {
+	var unlockErrors []error
+	for i := len(locks) - 1; i >= 0; i-- {
+		if err := unlockLoginCredentialFileLock(locks[i]); err != nil {
+			unlockErrors = append(unlockErrors, err)
+		}
+	}
+	return errors.Join(unlockErrors...)
+}
+
+func warnLoginCredentialUnlockFailure(err error) {
+	if err != nil {
+		fmt.Fprintf(stderrWriter(), "[pc] warning: could not release shared login/config lock: %v\n", err)
+	}
 }
 
 func acquireLoginCredentialProcessGate(ctx context.Context) error {
@@ -177,19 +230,54 @@ func loginCredentialLockTimeoutOrError(timeout time.Duration, err error) error {
 	return fmt.Errorf("acquire shared login/config lock: %w", err)
 }
 
-func loginCredentialLockPath() (string, error) {
+func loginCredentialLockPaths() ([]string, error) {
 	current, err := currentLoginOSUser()
 	if err != nil {
-		return "", fmt.Errorf("identify OS user for login lock: %w", err)
+		return nil, fmt.Errorf("identify OS user for login lock: %w", err)
 	}
 	if current == nil || strings.TrimSpace(current.Uid) == "" {
-		return "", fmt.Errorf("identify OS user for login lock: stable user ID is unavailable")
+		return nil, fmt.Errorf("identify OS user for login lock: stable user ID is unavailable")
 	}
-	root, err := loginCredentialSystemLockRoot(current)
+	runtimeCandidate := ""
+	if runtime.GOOS == "linux" {
+		runtimeCandidate = filepath.Join("/run/user", current.Uid)
+	}
+	roots, err := loginCredentialSystemLockRoots(current, runtimeCandidate)
 	if err != nil {
-		return "", fmt.Errorf("locate a safe, stable login lock directory: %w", err)
+		return nil, fmt.Errorf("locate safe, stable login lock roots: %w", err)
 	}
-	return loginCredentialLockPathFor(current, root)
+	return loginCredentialLockPathsFor(current, roots)
+}
+
+func loginCredentialLockPath() (string, error) {
+	paths, err := loginCredentialLockPaths()
+	if err != nil {
+		return "", err
+	}
+	return paths[0], nil
+}
+
+func loginCredentialLockPathsFor(current *user.User, roots []string) ([]string, error) {
+	paths := make([]string, 0, len(roots))
+	blocked := make([]string, 0, len(roots))
+	seen := make(map[string]struct{}, len(roots))
+	for _, root := range roots {
+		root = filepath.Clean(root)
+		if _, ok := seen[root]; ok {
+			continue
+		}
+		seen[root] = struct{}{}
+		path, err := loginCredentialLockPathFor(current, root)
+		if err != nil {
+			blocked = append(blocked, fmt.Sprintf("%q: %v", root, err))
+			continue
+		}
+		paths = append(paths, path)
+	}
+	if len(paths) != 0 {
+		return paths, nil
+	}
+	return nil, fmt.Errorf("no safe shared login/config lock directory is available; blocked candidates: %s; ask an administrator to remove a foreign-owned or symlink lock directory, or repair the shared temp root; pc will not use TMPDIR, TMP, TEMP, a home directory, or a config path", strings.Join(blocked, "; "))
 }
 
 func loginCredentialLockPathFor(current *user.User, rootDir string) (string, error) {
@@ -204,22 +292,38 @@ func loginCredentialLockPathFor(current *user.User, rootDir string) (string, err
 	// TMPDIR, config overrides, and the account home.
 	lockDir := filepath.Join(rootDir, loginCredentialLockDirectoryName(current.Uid))
 	if err := createLoginLockDirectory(lockDir, current.Uid); err != nil && !errors.Is(err, os.ErrExist) {
-		return "", fmt.Errorf("create login lock directory: %w", err)
+		return "", fmt.Errorf("create login lock directory %q: %w", lockDir, err)
 	}
 	info, err := os.Lstat(lockDir)
 	if err != nil {
-		return "", fmt.Errorf("inspect login lock directory: %w", err)
+		return "", fmt.Errorf("inspect login lock directory %q: %w", lockDir, err)
 	}
 	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return "", fmt.Errorf("login lock path is not a private directory")
+		return "", fmt.Errorf("login lock path %q is not a private directory", lockDir)
 	}
-	if err := verifyLoginLockDirectoryOwner(lockDir, info, current.Uid); err != nil {
-		return "", fmt.Errorf("verify login lock directory owner: %w", err)
+	if err := loginCredentialLockDirectoryOwnerCheck(lockDir, info, current.Uid); err != nil {
+		return "", fmt.Errorf("verify login lock directory owner for %q: %w", lockDir, err)
 	}
 	if err := secureLoginLockDirectory(lockDir, current.Uid); err != nil {
-		return "", fmt.Errorf("secure login lock directory: %w", err)
+		return "", fmt.Errorf("secure login lock directory %q: %w", lockDir, err)
 	}
 	return filepath.Join(lockDir, "auth-login.lock"), nil
+}
+
+func selectLoginCredentialSystemLockRoots(candidates []string, verify func(string) error) ([]string, error) {
+	roots := make([]string, 0, len(candidates))
+	blocked := make([]string, 0, len(candidates))
+	for _, candidate := range candidates {
+		if err := verify(candidate); err != nil {
+			blocked = append(blocked, fmt.Sprintf("%q: %v", candidate, err))
+			continue
+		}
+		roots = append(roots, filepath.Clean(candidate))
+	}
+	if len(roots) != 0 {
+		return roots, nil
+	}
+	return nil, fmt.Errorf("no safe OS-owned shared temp root is available; blocked candidates: %s; ask an administrator to restore the root-owned shared-temp permissions or provide a safe system temp root", strings.Join(blocked, "; "))
 }
 
 func loginCredentialLockDirectoryName(userID string) string {

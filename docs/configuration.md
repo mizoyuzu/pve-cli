@@ -184,31 +184,37 @@ including accounts referenced by another config file and orphaned entries. If a
 login is interrupted after writing the credential but before saving the config,
 that generation may remain orphaned and later logins skip it rather than
 overwriting it. Failed config saves remove only the newly staged account.
-Login commits and config read-modify-write commands use a per-user OS advisory
-lock in a private directory named
-`pve-cli-auth-lock-<user-id-hash>/auth-login.lock`. `pc` uses a fixed OS system
-temporary directory (`/tmp` on Linux and most Unix systems, `/private/tmp` on
-macOS, and the system Windows `Temp` directory); it never uses
-`TMPDIR`/`TMP`/`TEMP` or the session-dependent `/run/user/<uid>` directory to
-choose the lock root. The Linux lock root therefore remains the same whether a
-user session's runtime directory exists or not. The lock is independent of the
-account home, XDG config home, and config-file path, and is held through keyring
-writes, config saves, rollback, and the high-water update. Same-process
-transactions are also gated
-before opening the OS lock, which is necessary for process-associated `fcntl`
-locks. Lock acquisition is bounded to 30 seconds; if another login/config edit
-still holds it, the command asks you to retry.
+Login commits and config read-modify-write commands use per-user OS advisory
+locks in private directories named
+`pve-cli-auth-lock-<user-id-hash>/auth-login.lock`. `pc` checks fixed, ordered,
+OS-owned shared temp roots: `/tmp` then `/var/tmp` on Linux and most Unix
+systems; `/private/tmp` then `/private/var/tmp` on macOS; and the system Windows
+`Temp` directory followed by `ProgramData\Temp` when that directory is present
+and OS-owned. It never uses `TMPDIR`/`TMP`/`TEMP`, the session-dependent
+`/run/user/<uid>` directory, the account home, XDG config home, or the config
+file path. The Linux roots therefore stay the same whether a user session's
+runtime directory exists or not. Each process locks every candidate where it
+can safely establish its private, owner-verified lock directory, in that fixed
+order. This keeps processes mutually excluded when one candidate is blocked
+and a later candidate is used, or when an earlier candidate becomes available
+later. The lock is held through keyring writes, config saves, rollback, and the
+high-water update. Same-process transactions are gated before opening the OS
+locks, which is necessary for process-associated `fcntl` locks. Acquisition is
+bounded to 30 seconds; if another login/config edit still holds a lock, the
+command asks you to retry.
 
-The lock directory is created with private permissions and its OS owner is
-verified. On systems using a shared sticky temporary directory, another local
-user can pre-create the predictable per-user directory name first and cause a
-fail-closed denial of login/config writes; `pc` will not follow a symlink or
-accept a directory owned by another user, nor silently switch to a different
-lock path. Prefer a correctly configured system runtime directory where
-available. This prevents conflicting edits only among current `pc` writers
-that honor the lock; older binaries and external whole-file editors do not
-participate and can still overwrite newer config, including restoring removed
-headers.
+Lock directories are created with private permissions and their OS owner is
+verified; symlinks, foreign-owned directories, and unsafe/unavailable roots are
+skipped. If no safe candidate remains, the command fails closed and reports the
+blocked path(s); an administrator must remove or repair the offending path or
+restore a safe shared temp root. This fallback prevents a single predictable
+per-user directory from denying all writes, but a local adversary or system
+misconfiguration can still deny login/config writes by pre-creating every
+candidate lock directory or making every candidate root unavailable. `pc` does
+not delete such paths or fall back to untrusted/environment-dependent paths.
+These locks prevent conflicting edits only among current `pc` writers that
+honor them; older binaries and external whole-file editors do not participate
+and can still overwrite newer config, including restoring removed headers.
 
 ### API token (recommended)
 

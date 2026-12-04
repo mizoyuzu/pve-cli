@@ -8,8 +8,8 @@ import (
 	"os/user"
 )
 
-func loginCredentialSystemLockRoot(_ *user.User) (string, error) {
-	return "", fmt.Errorf("stable system lock roots are unsupported on this platform")
+func loginCredentialSystemLockRoots(_ *user.User, _ string) ([]string, error) {
+	return nil, fmt.Errorf("stable system lock roots are unsupported on this platform")
 }
 
 func verifyLoginLockDirectoryOwner(_ string, _ os.FileInfo, _ string) error { return nil }

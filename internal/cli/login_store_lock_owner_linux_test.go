@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -16,18 +17,23 @@ func TestLoginCredentialSystemLockRootIgnoresRuntimeDirectoryAvailability(t *tes
 	}
 	runtimeDir := filepath.Join(t.TempDir(), "run", "user", current.Uid)
 
-	withoutRuntimeDir, err := linuxLoginCredentialSystemLockRoot(current, runtimeDir)
+	withoutRuntimeDir, err := loginCredentialSystemLockRoots(current, runtimeDir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(runtimeDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	withRuntimeDir, err := linuxLoginCredentialSystemLockRoot(current, runtimeDir)
+	withRuntimeDir, err := loginCredentialSystemLockRoots(current, runtimeDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if withoutRuntimeDir != "/tmp" || withRuntimeDir != withoutRuntimeDir {
-		t.Fatalf("Linux lock root changed with runtime directory availability: absent=%q present=%q, want /tmp both times", withoutRuntimeDir, withRuntimeDir)
+	if len(withoutRuntimeDir) == 0 || withoutRuntimeDir[0] != "/tmp" || strings.Join(withRuntimeDir, "\x00") != strings.Join(withoutRuntimeDir, "\x00") {
+		t.Fatalf("Linux production lock-root selector changed with runtime directory availability: absent=%q present=%q, want the same fixed ordered roots beginning with /tmp", withoutRuntimeDir, withRuntimeDir)
+	}
+	for _, root := range withoutRuntimeDir {
+		if root == runtimeDir {
+			t.Fatalf("Linux production lock-root selector used runtime directory candidate %q", runtimeDir)
+		}
 	}
 }

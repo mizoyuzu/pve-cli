@@ -6,9 +6,10 @@ surface may change between minor releases.
 
 ## [Unreleased]
 
-- **Fixed**: login and config edits now wait at most 30 seconds for a shared
-  per-OS-user lock stored outside the account home, so read-only homes and
-  delayed keyring prompts cannot make other config operations block forever.
+- **Fixed**: login and config edits now wait at most 30 seconds for shared
+  per-OS-user locks in every safe fixed system-temp candidate, falling back when
+  a predictable lock directory is foreign-owned. Unlock failures warn on
+  stderr without turning a successful config commit into a failed login.
 - **Security**: persisted-header endpoint matching fails closed for non-ASCII
   DNS names and preserves case-sensitive IPv6 zone identifiers while still
   matching ASCII DNS names case-insensitively. `auth login` also aborts

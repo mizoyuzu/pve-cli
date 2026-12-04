@@ -15,16 +15,41 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func loginCredentialSystemLockRoot(_ *user.User) (string, error) {
+func loginCredentialSystemLockRoots(_ *user.User, _ string) ([]string, error) {
 	windowsDir, err := windows.GetSystemWindowsDirectory()
 	if err != nil {
-		return "", fmt.Errorf("locate the system Windows directory: %w", err)
+		return nil, fmt.Errorf("locate the system Windows directory: %w", err)
 	}
-	root := filepath.Join(windowsDir, "Temp")
-	if err := verifyWindowsDirectoryPath(root); err != nil {
-		return "", fmt.Errorf("fixed system temp directory %q is unsafe or unavailable (%w); repair it rather than using TMP/TEMP or a config/home directory", root, err)
+	candidates := []string{filepath.Join(windowsDir, "Temp")}
+	if programData, err := windows.KnownFolderPath(windows.FOLDERID_ProgramData, 0); err == nil {
+		candidates = append(candidates, filepath.Join(programData, "Temp"))
 	}
-	return root, nil
+	return selectLoginCredentialSystemLockRoots(candidates, verifyWindowsSharedTempDirectory)
+}
+
+func verifyWindowsSharedTempDirectory(path string) error {
+	if err := verifyWindowsDirectoryPath(path); err != nil {
+		return err
+	}
+	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+	if err != nil {
+		return err
+	}
+	owner, _, err := sd.Owner()
+	if err != nil {
+		return err
+	}
+	if owner == nil {
+		return fmt.Errorf("directory owner is unavailable")
+	}
+	switch strings.ToUpper(owner.String()) {
+	case "S-1-5-18", // LocalSystem
+		"S-1-5-32-544", // Builtin Administrators
+		"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464": // TrustedInstaller
+		return nil
+	default:
+		return fmt.Errorf("directory is not owned by Windows or an administrator")
+	}
 }
 
 func verifyWindowsDirectoryPath(path string) error {

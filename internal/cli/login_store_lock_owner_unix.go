@@ -13,35 +13,33 @@ import (
 	"syscall"
 )
 
-func loginCredentialSystemLockRoot(current *user.User) (string, error) {
+func loginCredentialSystemLockRoots(current *user.User, runtimeCandidate string) ([]string, error) {
+	if current == nil || strings.TrimSpace(current.Uid) == "" {
+		return nil, fmt.Errorf("stable OS user ID is unavailable")
+	}
 	if runtime.GOOS == "linux" {
-		// Always use the same verified root. /run/user/<uid> can appear or
-		// disappear during a session, which could split concurrent lock holders
-		// across different files.
-		return linuxLoginCredentialSystemLockRoot(current, filepath.Join("/run/user", current.Uid))
+		return linuxLoginCredentialSystemLockRoots(current, runtimeCandidate)
 	}
 
-	tempDir := "/tmp"
+	candidates := []string{"/tmp", "/var/tmp"}
 	if runtime.GOOS == "darwin" {
-		// On macOS /tmp is a symlink to /private/tmp; use the real system path.
-		tempDir = "/private/tmp"
+		// macOS exposes /tmp as a symlink; use its fixed system targets.
+		candidates = []string{"/private/tmp", "/private/var/tmp"}
 	}
-	if err := verifyUnixSharedTempDirectory(tempDir); err != nil {
-		return "", fmt.Errorf("fixed system temp directory %q is unsafe or unavailable (%w); repair it rather than using TMPDIR or a config/home directory", tempDir, err)
-	}
-	return tempDir, nil
+	return selectLoginCredentialSystemLockRoots(candidates, verifyUnixSharedTempDirectory)
 }
 
-func linuxLoginCredentialSystemLockRoot(current *user.User, _ string) (string, error) {
+func linuxLoginCredentialSystemLockRoots(current *user.User, _ string) ([]string, error) {
+	if current == nil {
+		return nil, fmt.Errorf("stable OS user ID is unavailable")
+	}
 	if _, err := strconv.ParseUint(current.Uid, 10, 64); err != nil {
-		return "", fmt.Errorf("invalid numeric user ID for system login lock directory")
+		return nil, fmt.Errorf("invalid numeric user ID for system login lock directory")
 	}
-	// The runtime directory candidate is intentionally ignored. Keeping it as an
-	// argument makes the invariant testable with a simulated per-user runtime dir.
-	if err := verifyUnixSharedTempDirectory("/tmp"); err != nil {
-		return "", fmt.Errorf("fixed system temp directory %q is unsafe or unavailable (%w); repair it rather than using TMPDIR or a config/home directory", "/tmp", err)
-	}
-	return "/tmp", nil
+	// The runtime-directory candidate is intentionally ignored. The production
+	// selector accepts it so tests exercise the exact selector with simulated
+	// present/absent runtime directories without changing the fixed root policy.
+	return selectLoginCredentialSystemLockRoots([]string{"/tmp", "/var/tmp"}, verifyUnixSharedTempDirectory)
 }
 
 func verifyUnixDirectoryPath(path string) error {
