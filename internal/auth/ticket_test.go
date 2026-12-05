@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -60,6 +61,46 @@ func TestTicketProviderLoginAndCSRF(t *testing.T) {
 func TestNewTicketRequiresCreds(t *testing.T) {
 	if _, err := NewTicket("https://h:8006", "", "", nil); err == nil {
 		t.Error("expected error without creds")
+	}
+}
+
+func TestNewTicketRejectsQueryAndFragmentBaseURLs(t *testing.T) {
+	cases := []struct {
+		name   string
+		suffix string
+		secret string
+	}{
+		{name: "query", suffix: "?route=query-secret", secret: "query-secret"},
+		{name: "malformed query", suffix: "?route=query-secret%zz", secret: "query-secret"},
+		{name: "empty query", suffix: "?"},
+		{name: "fragment", suffix: "#route=fragment-secret", secret: "fragment-secret"},
+		{name: "empty fragment", suffix: "#"},
+		{name: "escaped fragment", suffix: "#route=fragment%2Fsecret", secret: "fragment%2Fsecret"},
+	}
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		_, _ = w.Write([]byte(`{"data":{"ticket":"PVE:tkt","CSRFPreventionToken":"csrf"}}`))
+	}))
+	defer srv.Close()
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tp, err := NewTicket(srv.URL+tc.suffix, "root@pam", "password-secret", srv.Client())
+			if tp != nil {
+				t.Fatalf("NewTicket returned a provider for an invalid base URL: %#v", tp)
+			}
+			const wantErr = "ticket auth: server URL must not include a query or fragment"
+			if err == nil || err.Error() != wantErr {
+				t.Fatalf("NewTicket error = %v, want %q", err, wantErr)
+			}
+			if tc.secret != "" && strings.Contains(err.Error(), tc.secret) {
+				t.Errorf("error exposed URL component %q: %v", tc.secret, err)
+			}
+			if got := requests.Load(); got != 0 {
+				t.Errorf("server received %d request(s) before rejection", got)
+			}
+		})
 	}
 }
 

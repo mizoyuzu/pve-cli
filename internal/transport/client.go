@@ -31,6 +31,7 @@ type Options struct {
 	UserAgent  string
 	RateQPS    float64 // client-side rate limit in requests/sec; <=0 disables
 	Burst      int     // token-bucket burst; defaults to max(1, ceil(RateQPS))
+	Headers    http.Header
 }
 
 // Client is the base HTTP client. It is safe for concurrent use.
@@ -41,6 +42,7 @@ type Client struct {
 	maxRetries int
 	debug      bool
 	userAgent  string
+	headers    http.Header
 	limiter    *rate.Limiter
 	tlsConf    *tls.Config
 }
@@ -70,6 +72,9 @@ type Request struct {
 func New(opt Options) (*Client, error) {
 	if opt.BaseURL == "" {
 		return nil, fmt.Errorf("transport: BaseURL is required")
+	}
+	if auth.URLHasQueryOrFragment(opt.BaseURL) {
+		return nil, fmt.Errorf("transport: BaseURL must not include a query or fragment")
 	}
 	u, err := url.Parse(strings.TrimRight(opt.BaseURL, "/"))
 	if err != nil {
@@ -105,6 +110,7 @@ func New(opt Options) (*Client, error) {
 		maxRetries: retries,
 		debug:      opt.Debug,
 		userAgent:  ua,
+		headers:    cloneHeader(opt.Headers),
 		limiter:    newLimiter(opt.RateQPS, opt.Burst),
 		tlsConf:    tlsConf,
 	}, nil
@@ -211,7 +217,7 @@ func (c *Client) doAttempts(ctx context.Context, req *Request) ([]byte, error) {
 				continue
 			}
 			lastErr = &protocol.APIError{Kind: protocol.KindTransport, Message: transErr.Error()}
-			if errors.Is(transErr, ErrRedirectRefused) {
+			if errors.Is(transErr, ErrRedirectRefused) || errors.Is(transErr, auth.ErrTicketRedirectRefused) {
 				return nil, lastErr // deterministic: retrying hits the same redirect
 			}
 			continue // transport errors are always retryable for idempotent reqs
@@ -234,8 +240,10 @@ func (c *Client) doAttempts(ctx context.Context, req *Request) ([]byte, error) {
 
 // attempt performs a single HTTP round-trip.
 func (c *Client) attempt(ctx context.Context, req *Request) (body []byte, status int, err error) {
-	u := *c.base
-	u.Path = "/api2/json" + req.Path
+	u, err := apiRequestURL(c.base, req.Path)
+	if err != nil {
+		return nil, 0, err
+	}
 
 	// Only POST/PUT/PATCH carry a request body; for GET/DELETE/etc. any params
 	// go in the query string (PVE rejects a body on DELETE with HTTP 501).
@@ -279,6 +287,19 @@ func (c *Client) attempt(ctx context.Context, req *Request) (body []byte, status
 	if contentType != "" {
 		httpReq.Header.Set("Content-Type", contentType)
 	}
+	for name, values := range c.headers {
+		if len(values) == 0 {
+			continue
+		}
+		httpReq.Header.Del(name)
+		for i, value := range values {
+			if i == 0 {
+				httpReq.Header.Set(name, value)
+			} else {
+				httpReq.Header.Add(name, value)
+			}
+		}
+	}
 	if c.auth != nil {
 		if err := c.auth.Apply(httpReq, write); err != nil {
 			return nil, 0, fmt.Errorf("apply auth: %w", err)
@@ -302,6 +323,13 @@ func (c *Client) attempt(ctx context.Context, req *Request) (body []byte, status
 		fmt.Fprintf(stderr, "[pc] -> %d (%d bytes)\n", resp.StatusCode, len(b))
 	}
 	return b, resp.StatusCode, nil
+}
+
+func cloneHeader(src http.Header) http.Header {
+	if src == nil {
+		return nil
+	}
+	return src.Clone()
 }
 
 // EnsureSecureURL rejects sending credentials over plaintext http to a

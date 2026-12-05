@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/ciroiriarte/pve-cli/internal/auth"
@@ -59,8 +60,8 @@ func TestTokenClientRefusesRedirect(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = c.DoRaw(context.Background(), &Request{Method: http.MethodGet, Path: "/version"})
-	if err == nil || !strings.Contains(err.Error(), "refusing to follow redirect to "+dst.URL) {
-		t.Fatalf("expected redirect refusal naming %s, got %v", dst.URL, err)
+	if err == nil || !strings.Contains(err.Error(), "refusing to follow redirect") {
+		t.Fatalf("expected redirect refusal, got %v", err)
 	}
 	if *leaked {
 		t.Error("token was sent to the redirect target")
@@ -111,6 +112,37 @@ func TestTicketLoginRefusesRedirect(t *testing.T) {
 		if *leaked {
 			t.Errorf("HTTP %d: password was replayed to the redirect target", code)
 		}
+	}
+}
+
+func TestAPIClientDoesNotRetryTicketLoginRedirectRefusal(t *testing.T) {
+	var ticketRequests atomic.Int32
+	src := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/access/ticket") {
+			ticketRequests.Add(1)
+		}
+		http.Redirect(w, r, "https://redirect-target.example/", http.StatusTemporaryRedirect)
+	}))
+	defer src.Close()
+
+	tls := TLSConfig{Fingerprint: pinOf(src)}
+	hc, err := NewHTTPClient(tls, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tp, err := auth.NewTicket(src.URL, "root@pam", "pw", hc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := New(Options{BaseURL: src.URL, Auth: tp, TLS: tls, MaxRetries: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.DoRaw(context.Background(), &Request{Method: http.MethodGet, Path: "/version"}); err == nil || !strings.Contains(err.Error(), auth.ErrTicketRedirectRefused.Error()) {
+		t.Fatalf("ticket login redirect error = %v, want refusal", err)
+	}
+	if got := ticketRequests.Load(); got != 1 {
+		t.Errorf("ticket endpoint received %d requests, want 1 (refusal is not retryable)", got)
 	}
 }
 

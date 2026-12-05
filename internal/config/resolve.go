@@ -31,6 +31,7 @@ type Settings struct {
 	TLSInsecure  bool
 	RateQPS      float64
 	RateBurst    int
+	Headers      Headers
 	ProfileName  string
 	ContextName  string
 	// OTP is a two-factor (TOTP) code for ticket auth, from PVE_CLI_OTP.
@@ -57,6 +58,7 @@ type Overrides struct {
 	Output      string
 	Insecure    *bool
 	Fingerprint string
+	Headers     []string
 	// Warn receives non-fatal warnings (e.g. a plaintext secret in config);
 	// nil means os.Stderr. Shell completion passes io.Discard.
 	Warn io.Writer
@@ -74,6 +76,16 @@ func ResolveProvider(f *File, ov Overrides) (string, error) {
 		return "", err
 	}
 	return effectiveProvider(sel, ov), nil
+}
+
+// SelectedProfileName returns the profile selected by the shared flag/env/
+// context precedence, without resolving credentials or other settings.
+func SelectedProfileName(f *File, ov Overrides) (string, error) {
+	sel, err := selectProfile(f, ov)
+	if err != nil {
+		return "", err
+	}
+	return sel.profName, nil
 }
 
 // selection is the context/profile chosen by the shared precedence rules.
@@ -143,7 +155,6 @@ func Resolve(f *File, ov Overrides) (*Settings, error) {
 		s.RateQPS = prof.RateLimit.QPS
 		s.RateBurst = prof.RateLimit.Burst
 	}
-
 	// The secret is decided up front (flag > flag ref > env > profile) and the
 	// profile's reference is dereferenced only when nothing higher is set, so a
 	// locked/unavailable keyring can't block a valid env/flag override.
@@ -206,11 +217,208 @@ func Resolve(f *File, ov Overrides) (*Settings, error) {
 		s.AuthType = "token"
 	}
 	s.Server = WithDefaultPort(s.Provider, s.Server)
+	var profileHeaders Headers
+	if profName != "" && len(sel.prof.Headers) > 0 {
+		if HeadersMatch(sel.prof, s.Provider, s.Server) {
+			profileHeaders = sel.prof.Headers
+		} else {
+			WarnProfileHeadersSkipped(ov.Warn, profName, headersEndpoint(sel.prof), s.Server)
+		}
+	}
+	s.Headers, err = ResolveHeaders(profileHeaders, profName, ov.Headers)
+	if err != nil {
+		return nil, err
+	}
 	return s, nil
 }
 
 // PBSDefaultPort is the port Proxmox Backup Server's API listens on.
 const PBSDefaultPort = "8007"
+
+// SameServerFor reports whether two server URLs identify the same API endpoint,
+// interpreting each URL with its own provider's default port. Trailing slashes
+// are ignored.
+func SameServerFor(providerA, a, providerB, b string) bool {
+	return sameServerEndpoint(providerA, a, providerB, b)
+}
+
+// SameServer reports whether two server URLs identify the same API endpoint
+// for one provider. It follows the endpoint implied by the URL as dialed:
+// omitted HTTPS/HTTP ports resolve to 443/80 for PVE/PDM, while PBS uses its
+// configured API port, 8007, regardless of scheme. Trailing slashes are ignored.
+func SameServer(provider, a, b string) bool {
+	return SameServerFor(provider, a, provider, b)
+}
+
+// NormalizeEndpoint returns the canonical endpoint URL and whether server is
+// an absolute URL with a host. The normalization follows the endpoint implied
+// by the provider, including its default port.
+func NormalizeEndpoint(provider, server string) (string, bool) {
+	return normalizeServer(provider, server)
+}
+
+// SanitizeEndpoint returns a safe display form of an endpoint URL. It keeps
+// only the scheme, host, port, and path so diagnostics never expose userinfo,
+// query parameters, or fragments. Invalid or non-absolute values are replaced
+// with a fixed placeholder rather than echoed.
+func SanitizeEndpoint(server string) string {
+	if server == "" {
+		return ""
+	}
+	u, err := url.Parse(server)
+	if err != nil || !u.IsAbs() || u.Scheme == "" || u.Host == "" || u.Hostname() == "" {
+		return "<invalid endpoint>"
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.ForceQuery = false
+	u.Fragment = ""
+	u.RawFragment = ""
+	return u.String()
+}
+
+// HeadersMatch reports whether profile's persisted headers are bound to the
+// effective endpoint. HeadersServer is authoritative when present; older
+// profiles without it retain the historical binding to Server.
+func HeadersMatch(profile Profile, provider, server string) bool {
+	return SameServerFor(profile.Provider, headersEndpoint(profile), provider, server)
+}
+
+func headersEndpoint(profile Profile) string {
+	if profile.HeadersServer != "" {
+		return profile.HeadersServer
+	}
+	return profile.Server
+}
+
+func sameServerEndpoint(providerA, a, providerB, b string) bool {
+	na, oka := normalizeServer(providerA, a)
+	nb, okb := normalizeServer(providerB, b)
+	return oka && okb && na == nb
+}
+
+// normalizeServer canonicalizes the URL endpoint that the request transport
+// will dial. PVE/PDM use the scheme's implicit HTTP(S) port; PBS URLs instead
+// receive an explicit 8007 default before dialing, regardless of scheme.
+func normalizeServer(provider, server string) (string, bool) {
+	server = strings.TrimSpace(server)
+	if server == "" {
+		return "", false
+	}
+	u, err := url.Parse(server)
+	if err != nil || u.Scheme == "" || u.Hostname() == "" {
+		return "", false
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	host, ok := normalizeEndpointHost(u.Hostname())
+	if !ok {
+		return "", false
+	}
+	port := u.Port()
+	provider = strings.ToLower(strings.TrimSpace(provider))
+	if provider == "" {
+		provider = "pve"
+	}
+	if port == "" {
+		switch provider {
+		case "pve", "pdm":
+			switch u.Scheme {
+			case "https":
+				port = "443"
+			case "http":
+				port = "80"
+			}
+		case "pbs":
+			port = PBSDefaultPort
+		}
+	}
+	if port != "" {
+		if n, err := strconv.Atoi(port); err == nil {
+			port = strconv.Itoa(n)
+		}
+		u.Host = net.JoinHostPort(host, port)
+	} else if strings.Contains(host, ":") {
+		u.Host = "[" + host + "]"
+	} else {
+		u.Host = host
+	}
+	escapedPath := canonicalizeEscapedPath(u.EscapedPath())
+	escapedPath = strings.TrimRight(escapedPath, "/")
+	path, err := url.PathUnescape(escapedPath)
+	if err != nil {
+		return "", false
+	}
+	u.Path = path
+	defaultEscapedPath := (&url.URL{Path: path}).EscapedPath()
+	if escapedPath != defaultEscapedPath {
+		u.RawPath = escapedPath
+	} else {
+		u.RawPath = ""
+	}
+	return u.String(), true
+}
+
+// normalizeEndpointHost canonicalizes ASCII DNS names and IP literals. HTTP
+// dialers may IDNA-map Unicode DNS names, so comparing Unicode code points
+// directly could disagree with the host actually dialed; reject non-ASCII DNS
+// names rather than risk binding headers to the wrong host.
+// IPv6 addresses are canonicalized without changing their zone identifier:
+// interface names are case-sensitive on some systems and part of the dial target.
+func normalizeEndpointHost(host string) (string, bool) {
+	if strings.Contains(host, ":") {
+		address, zone, hasZone := strings.Cut(host, "%")
+		ip := net.ParseIP(address)
+		if ip == nil || (hasZone && zone == "") {
+			return "", false
+		}
+		normalized := ip.String()
+		if hasZone {
+			normalized += "%" + zone
+		}
+		return normalized, true
+	}
+	if host == "" || !isASCIIHost(host) {
+		return "", false
+	}
+	return strings.ToLower(host), true
+}
+
+func isASCIIHost(host string) bool {
+	for i := 0; i < len(host); i++ {
+		if host[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+// canonicalizeEscapedPath normalizes the hex digits of valid percent escapes
+// without decoding reserved characters such as an encoded path separator.
+func canonicalizeEscapedPath(path string) string {
+	canonical := []byte(path)
+	for i := 0; i+2 < len(canonical); i++ {
+		if canonical[i] != '%' {
+			continue
+		}
+		for _, index := range []int{i + 1, i + 2} {
+			if canonical[index] >= 'a' && canonical[index] <= 'f' {
+				canonical[index] -= 'a' - 'A'
+			}
+		}
+		i += 2
+	}
+	return string(canonical)
+}
+
+// WarnProfileHeadersSkipped reports that saved profile headers were skipped
+// because their bound endpoint differs from the effective server. Endpoint
+// values are sanitized before they are written.
+func WarnProfileHeadersSkipped(w io.Writer, profile, headersServer, effectiveServer string) {
+	if w == nil {
+		w = os.Stderr
+	}
+	fmt.Fprintf(w, "[pc] warning: saved headers for profile %q were not sent because the effective server %q differs from the endpoint %q headers were saved for; use --header/PVE_CLI_HEADERS or select profile %q with --profile before re-running `pc config header set` to bind headers to this server\n", profile, SanitizeEndpoint(effectiveServer), SanitizeEndpoint(headersServer), profile)
+}
 
 // WithDefaultPort fills in PBS's API port (8007) when a pbs server URL names no
 // port, so `https://backup.example` reaches the API rather than :443. PVE and
@@ -218,6 +426,12 @@ const PBSDefaultPort = "8007"
 // that doesn't parse as an absolute URL with a host.
 func WithDefaultPort(provider, server string) string {
 	if provider != "pbs" || server == "" {
+		return server
+	}
+	// Preserve raw query/fragment delimiters for validation by callers. Parsing
+	// and reserializing can erase an empty fragment (`.../#`) or query (`...?`).
+	// Escaped path characters such as `%23` do not contain a raw delimiter.
+	if strings.ContainsAny(server, "?#") {
 		return server
 	}
 	u, err := url.Parse(server)

@@ -89,15 +89,27 @@ func newTFA(t *testing.T, s *tfaServer) (*TicketProvider, *httptest.Server) {
 }
 
 type memCache struct {
-	c       CachedTicket
-	ok      bool
-	saves   int
-	deletes int
+	c        CachedTicket
+	ok       bool
+	saves    int
+	deletes  int
+	rejected map[string]bool
 }
 
-func (m *memCache) Load() (CachedTicket, bool) { return m.c, m.ok }
-func (m *memCache) Save(c CachedTicket)        { m.c, m.ok = c, true; m.saves++ }
-func (m *memCache) Delete()                    { m.c, m.ok = CachedTicket{}, false; m.deletes++ }
+func (m *memCache) Load() (CachedTicket, bool) {
+	if !m.ok || m.rejected[m.c.Ticket] {
+		return CachedTicket{}, false
+	}
+	return m.c, true
+}
+func (m *memCache) Save(c CachedTicket) { m.c, m.ok = c, true; m.saves++ }
+func (m *memCache) Delete()             { m.c, m.ok = CachedTicket{}, false; m.deletes++ }
+func (m *memCache) Reject(ticket string) {
+	if m.rejected == nil {
+		m.rejected = make(map[string]bool)
+	}
+	m.rejected[ticket] = true
+}
 
 func applyGet(t *testing.T, tp *TicketProvider) (*http.Request, error) {
 	t.Helper()
@@ -134,6 +146,27 @@ func TestTicketTFAChallengeWithOTP(t *testing.T) {
 	}
 	if !cache.ok || cache.c.Ticket != tfaTicket || cache.c.User != tfaUser {
 		t.Errorf("TFA ticket not cached: %+v", cache.c)
+	}
+}
+
+func TestTicketTFAPasswordLoginUsesInMemoryTicketWhenCacheLockFails(t *testing.T) {
+	s := &tfaServer{}
+	tp, _ := newTFA(t, s)
+	tp.OTP = tfaCode
+	tp.Cache = &failingContextTicketCache{err: context.DeadlineExceeded}
+
+	req, err := applyGet(t, tp)
+	if err != nil {
+		t.Fatalf("TFA password login failed after cache lock failure: %v", err)
+	}
+	if cookie, err := req.Cookie("PVEAuthCookie"); err != nil || cookie.Value != tfaTicket {
+		t.Fatalf("request auth cookie = %v, %v; want in-memory TFA ticket", cookie, err)
+	}
+	if !tp.TFA() {
+		t.Fatal("TFA() = false after successful challenge")
+	}
+	if len(s.posts) != 2 || s.posts[1]["password"] != "totp:"+tfaCode {
+		t.Fatalf("TFA login requests = %#v, want password and consumed one-time code", s.posts)
 	}
 }
 
@@ -459,8 +492,8 @@ func TestTicketInvalidateCacheAdopted(t *testing.T) {
 	if !tp.Invalidate() {
 		t.Fatal("Invalidate() = false for a cache-adopted ticket")
 	}
-	if cache.ok || cache.deletes != 1 {
-		t.Errorf("stale cache entry not deleted: %+v", cache)
+	if !cache.ok || cache.deletes != 0 || cache.c.Ticket != "PVE:stale" || !cache.rejected["PVE:stale"] {
+		t.Errorf("invalidation must leave the cache slot present and mark only the stale ticket: %+v", cache)
 	}
 	tp.OTP = tfaCode
 	if _, err := applyGet(t, tp); err != nil {
@@ -474,8 +507,9 @@ func TestTicketInvalidateCacheAdopted(t *testing.T) {
 	}
 }
 
-// A plain (non-TFA) password login deletes a stale persisted TFA ticket.
-func TestTicketNonTFALoginClearsCache(t *testing.T) {
+// A plain (non-TFA) password login through TicketProvider does not own the
+// persisted route cache; CLI login retires the prior ticket after profile commit.
+func TestTicketNonTFALoginKeepsScopedCache(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api2/json/access/ticket", func(w http.ResponseWriter, _ *http.Request) {
 		w.Write([]byte(`{"data":{"ticket":"PVE:plain","CSRFPreventionToken":"c"}}`))
@@ -488,7 +522,10 @@ func TestTicketNonTFALoginClearsCache(t *testing.T) {
 	if err := tp.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if cache.ok || cache.deletes != 1 || cache.saves != 0 {
-		t.Errorf("non-TFA login must delete (not save) the cache entry: %+v", cache)
+	if got := cookieValue(t, tp); got != "PVE:plain" {
+		t.Fatalf("Refresh adopted a cached ticket: cookie = %q, want PVE:plain", got)
+	}
+	if !cache.ok || cache.c.Ticket != "PVE:old" || cache.deletes != 0 || cache.saves != 0 || cache.rejected["PVE:old"] {
+		t.Errorf("non-TFA login must leave the scoped cache entry untouched: %+v", cache)
 	}
 }

@@ -20,6 +20,30 @@ the code and must be preserved.
   for ad-hoc checks via `PVE_CLI_SERVER` / `PVE_CLI_TOKEN_ID` /
   `PVE_CLI_TOKEN_SECRET` / `PVE_CLI_TLS_FINGERPRINT` env vars.
 
+### Vendored flock delta
+
+`vendor/github.com/gofrs/flock` is pinned at v0.12.1 and carries local
+AIX/Solaris fcntl fixes: lock identity uses device+inode; failed probes do not
+become owners or close another instance's protecting descriptor; conversions
+preserve mode state and a failed read-to-write upgrade preserves the read lock;
+queued waiters are woken only after the previous owner's descriptor is closed;
+deferred descriptor retention is globally bounded with backpressure before new
+descriptors are opened.
+Keep the regression tests in `flock_unix_fcntl_test.go` and
+`flock_unix_test.go`. The vendored tests are skipped by the repository's normal
+`go test ./...`; run these on native hosts (cross-compilation does not execute
+the locking tests):
+
+```sh
+go test github.com/gofrs/flock # native Linux exercises flock_unix_test.go
+GOOS=aix GOARCH=ppc64 go test github.com/gofrs/flock
+GOOS=solaris GOARCH=amd64 go test github.com/gofrs/flock
+```
+
+Before regenerating `vendor/`, verify that the selected upstream source has all
+these fixes and regression coverage; do not assume a version bump preserves the
+local behavior.
+
 ## Key design decisions
 
 ### 1. Output: `json`/`yaml` is the stable scripting contract; the table is not
@@ -133,10 +157,26 @@ each render, so it never affects parsing.
 
 ### 11. `auth login` supports token and ticket auth via mutually-exclusive flags
 `pc auth login` takes exactly one of `--token-id` (token) or `--user` (ticket,
-prompts for the password). Both paths share the credential-storage logic: the
-secret/password goes to the keyring (inline fallback), the profile records
-`auth.type` accordingly, and the TOFU fingerprint probe runs for both. Verify a
-login with `pc config test-auth`.
+prompts for the password). By default both paths share the credential-storage
+logic: the secret/password goes to the keyring (inline fallback only after a
+candidate account was confirmed absent and keyring `Set` failed), the profile records
+`auth.type` accordingly, and the TOFU fingerprint probe runs for both. If the
+candidate lookup fails, login aborts rather than risking an overwrite or
+plaintext fallback. Generated credential accounts are operation-unique
+(`<profile>:<generation>:<random nonce>`); filesystem locks coordinate config
+edits/high-water marks but are not relied on for keyring uniqueness. Login and
+all CLI config read-modify-write commands take both the selected system lock
+candidates and a persistent sibling lock in the config file's own directory, so
+cooperating writers still serialize when their temporary filesystem namespaces
+differ. Verify a login with `pc config test-auth`.
+
+Token login also has an explicit `--no-keyring` mode that requires and preserves
+`--token-secret-ref env:NAME`; it performs no keyring reads, writes, or deletes.
+The normal mode remains fail-closed when a generated keyring account cannot be
+inspected. Replacing an existing `secret_ref` never deletes the old keyring
+entry: a URI cannot establish `pc` ownership or rule out consumers in other
+configs, applications, or backups. Rollback may still delete the operation's
+newly staged account because that account was just created uniquely by `pc`.
 
 TFA (#18) lives in `auth.TicketProvider`, so `auth login` and runtime ticket
 acquisition share it: a `NeedTFA` / `…:!tfa!` challenge is answered with
@@ -144,6 +184,26 @@ acquisition share it: a `NeedTFA` / `…:!tfa!` challenge is answered with
 the `otpPrompter` TTY seam, else a KindAuth error, exit 2). The TFA-confirmed
 ticket is cached in the keyring (`ticket:<provider>:<user>@<server>`) and renewed with the
 ticket as password (no re-prompt); it is never written to the config file.
+Header-routed ticket keys use the canonical config endpoint identity and a
+versioned, length-prefixed digest. Rejected cached tickets get per-ticket
+keyring markers (hashes only, never raw tickets), so retiring one cannot erase a
+concurrent replacement. During `auth login`, publish a TFA ticket only after
+server verification, but before profile commit. Recovery guidance that says the
+verified session remains available is allowed only after a usable same-user,
+same-route ticket is confirmed in the keyring; a failed/contended lock wait
+must be reported as such. An unavailable keyring remains best-effort but must
+not be described as a cached ticket. Ticket persistence waits are bounded and
+observe the command context so a stalled lock holder cannot delay login after
+Proxmox consumes a recovery code. Initial request-time TFA password-login and
+routine renewal persistence are both best-effort because the in-memory ticket
+still authenticates the current request. Explicit `auth login` reports a ticket
+cache write failure as a warning after the profile is saved, and succeeds;
+profile-commit failures still report the combined error. Failure to retire a
+previous ticket after a successful plain-password login is surfaced as a warning
+without failing login. Other best-effort marker/deletion operations also have
+bounded waits and skip unsafe mutations. The shared lock namespace is
+per OS user and must not depend on XDG cache settings. Never cache an unverified
+route or expose credentials on lookup errors.
 Login failures are `*protocol.APIError`s, which the transport returns without
 retrying, so a bad code is never re-sent or re-prompted.
 

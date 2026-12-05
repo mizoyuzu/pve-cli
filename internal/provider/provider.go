@@ -64,9 +64,15 @@ type Provider interface {
 	Raw(ctx context.Context, method, path string, params url.Values) ([]byte, error)
 }
 
-// KeyringService is the OS keyring service pve-cli stores credentials and
-// cached TFA tickets under.
+// KeyringService is the legacy OS keyring service pve-cli continues to use for
+// existing secret refs and cached TFA tickets. Newly generated login
+// credentials use CredentialKeyringService to avoid collisions with older
+// binaries that store profile-named accounts in this namespace.
 const KeyringService = "pve-cli"
+
+// CredentialKeyringService is the isolated OS keyring service for credentials
+// staged by new `pc auth login` operations.
+const CredentialKeyringService = "pve-cli.credentials"
 
 // NewClient builds the raw transport client (auth + TLS + rate limit) from
 // resolved settings. Exposed for low-level needs like the websocket console.
@@ -98,11 +104,11 @@ func NewClient(s *config.Settings, debug bool) (*transport.Client, error) {
 		}
 		ap = t
 	case "ticket":
-		hc, err := transport.NewHTTPClient(tlsCfg, 0)
+		hc, err := transport.NewHTTPClient(tlsCfg, 0, config.HeaderFromMap(s.Headers))
 		if err != nil {
 			return nil, err
 		}
-		t, err := auth.NewProviderTicket(s.Provider, KeyringService, s.Server, s.User, s.Secret, hc)
+		t, err := auth.NewProviderTicket(s.Provider, KeyringService, s.Server, s.User, s.Secret, hc, config.HeadersFingerprint(s.Headers))
 		if err != nil {
 			return nil, err
 		}
@@ -122,6 +128,7 @@ func NewClient(s *config.Settings, debug bool) (*transport.Client, error) {
 		UserAgent: "pve-cli",
 		RateQPS:   s.RateQPS,
 		Burst:     s.RateBurst,
+		Headers:   config.HeaderFromMap(s.Headers),
 	})
 }
 

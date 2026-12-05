@@ -23,7 +23,7 @@ import (
 // NewHTTPClient builds a stdlib *http.Client with the given TLS policy and
 // timeout. Exported so other layers (e.g. ticket-auth login) can issue requests
 // with the same TLS handling without depending on the request pipeline.
-func NewHTTPClient(tlsConf TLSConfig, timeout time.Duration) (*http.Client, error) {
+func NewHTTPClient(tlsConf TLSConfig, timeout time.Duration, headers ...http.Header) (*http.Client, error) {
 	cfg, err := tlsConf.build()
 	if err != nil {
 		return nil, err
@@ -31,19 +31,63 @@ func NewHTTPClient(tlsConf TLSConfig, timeout time.Duration) (*http.Client, erro
 	if timeout == 0 {
 		timeout = 30 * time.Second
 	}
-	return &http.Client{
+	client := &http.Client{
 		Timeout:       timeout,
 		Transport:     &http.Transport{TLSClientConfig: cfg},
 		CheckRedirect: refuseRedirect,
-	}, nil
+	}
+	if len(headers) > 0 {
+		client = WithHeaders(client, headers[0])
+	}
+	return client, nil
+}
+
+// WithHeaders returns a shallow client copy whose transport applies custom
+// headers using the production wrapper. The underlying transport is preserved;
+// callers can configure it (for example, to route a test dial) before wrapping.
+func WithHeaders(client *http.Client, headers http.Header) *http.Client {
+	if client == nil || len(headers) == 0 {
+		return client
+	}
+	clientCopy := *client
+	base := clientCopy.Transport
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	clientCopy.Transport = headerRoundTripper{base: base, headers: cloneHeader(headers)}
+	return &clientCopy
+}
+
+type headerRoundTripper struct {
+	base    http.RoundTripper
+	headers http.Header
+}
+
+func (t headerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	clone.Header = req.Header.Clone()
+	for name, values := range t.headers {
+		if len(values) == 0 {
+			continue
+		}
+		clone.Header.Del(name)
+		for i, value := range values {
+			if i == 0 {
+				clone.Header.Set(name, value)
+			} else {
+				clone.Header.Add(name, value)
+			}
+		}
+	}
+	return t.base.RoundTrip(clone)
 }
 
 // refuseRedirect is the CheckRedirect policy for every credentialed client.
 // The PVE/PDM APIs never redirect; following one could downgrade https→http
 // (Go forwards Authorization/cookies on same-host redirects regardless of
 // scheme) or replay the ticket-login password body on a 307/308.
-func refuseRedirect(req *http.Request, _ []*http.Request) error {
-	return fmt.Errorf("%w to %s", ErrRedirectRefused, req.URL.Redacted())
+func refuseRedirect(_ *http.Request, _ []*http.Request) error {
+	return ErrRedirectRefused
 }
 
 // ErrRedirectRefused is returned (wrapped) when a server answers with a

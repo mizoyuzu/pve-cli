@@ -28,8 +28,8 @@ const (
 )
 
 // Invalidator is implemented by auth providers that can tell a 401 was caused
-// by a stale persisted credential. Invalidate drops it and reports whether a
-// retry with fresh credentials makes sense.
+// by a stale persisted credential. Invalidate retires that exact cached ticket
+// and reports whether a retry with fresh credentials makes sense.
 type Invalidator interface {
 	Invalidate() bool
 }
@@ -49,6 +49,17 @@ func EnsureSecureURL(u *url.URL) error {
 		return fmt.Errorf("transport: refusing to send credentials over %q to %q — use https (loopback http is allowed for tunnels/tests)", u.Scheme, u.Hostname())
 	}
 	return nil
+}
+
+// URLHasQueryOrFragment reports whether a server base URL contains a query or
+// fragment. Checking the raw delimiters also catches malformed values and empty
+// query/fragment delimiters that url.Parse doesn't preserve in its fields.
+func URLHasQueryOrFragment(raw string) bool {
+	if strings.ContainsAny(raw, "?#") {
+		return true
+	}
+	u, err := url.Parse(raw)
+	return err == nil && (u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawFragment != "")
 }
 
 // isLoopbackHost reports whether host is a loopback address or "localhost",
@@ -73,7 +84,7 @@ func isLoopbackHost(host string) bool {
 // NeedTFA). The provider answers it with a second /access/ticket call carrying
 // tfa-challenge=<challenge> and password=totp:<code>. Because the password
 // alone can't produce a usable ticket for such a user, a TFA-confirmed ticket
-// is persisted in Cache and renewed from there on later runs.
+// is persisted best-effort in Cache and renewed from there on later runs.
 type TicketProvider struct {
 	baseURL  string // e.g. https://host:8006
 	user     string // user@realm
@@ -123,15 +134,15 @@ func CookieNameFor(provider string) string {
 
 // NewProviderTicket is the single construction point for a backend's ticket
 // provider: it applies the backend's cookie name and the keyring ticket cache
-// (keyed by provider, user and server), so `pc auth login` and the runtime
-// client always cache and replay the same cookie.
-func NewProviderTicket(provider, service, baseURL, user, password string, client *http.Client) (*TicketProvider, error) {
+// (keyed by provider, user, server, and optionally routing headers), so
+// `pc auth login` and the runtime client always cache and replay the same cookie.
+func NewProviderTicket(provider, service, baseURL, user, password string, client *http.Client, route ...string) (*TicketProvider, error) {
 	t, err := NewTicket(baseURL, user, password, client)
 	if err != nil {
 		return nil, err
 	}
 	t.CookieName = CookieNameFor(provider)
-	t.Cache = NewKeyringTicketCache(service, provider, baseURL, user)
+	t.Cache = NewKeyringTicketCache(service, provider, baseURL, user, route...)
 	return t, nil
 }
 
@@ -141,6 +152,9 @@ func NewProviderTicket(provider, service, baseURL, user, password string, client
 func NewTicket(baseURL, user, password string, client *http.Client) (*TicketProvider, error) {
 	if user == "" || password == "" {
 		return nil, fmt.Errorf("ticket auth requires a user and password")
+	}
+	if URLHasQueryOrFragment(baseURL) {
+		return nil, fmt.Errorf("ticket auth: server URL must not include a query or fragment")
 	}
 	base := strings.TrimRight(baseURL, "/")
 	u, err := url.Parse(base)
@@ -153,13 +167,21 @@ func NewTicket(baseURL, user, password string, client *http.Client) (*TicketProv
 	if client == nil {
 		// Not http.DefaultClient: it follows redirects, and a 307/308 would
 		// replay the password body to the redirect target.
-		client = &http.Client{
-			Timeout: 30 * time.Second,
-			CheckRedirect: func(req *http.Request, _ []*http.Request) error {
-				return fmt.Errorf("ticket login: refusing to follow redirect to %s", req.URL.Redacted())
-			},
-		}
+		client = &http.Client{Timeout: 30 * time.Second}
 	}
+	// Intercept redirects at the RoundTripper boundary, before net/http parses
+	// Location. A malformed Location can otherwise appear verbatim in the error
+	// returned by Client.Do, including sensitive query parameters.
+	clientCopy := *client
+	baseTransport := clientCopy.Transport
+	if baseTransport == nil {
+		baseTransport = http.DefaultTransport
+	}
+	clientCopy.Transport = refusingTicketRedirectRoundTripper{base: baseTransport}
+	clientCopy.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+		return ErrTicketRedirectRefused
+	}
+	client = &clientCopy
 	return &TicketProvider{
 		baseURL:  base,
 		user:     user,
@@ -197,25 +219,19 @@ func (t *TicketProvider) Refresh(ctx context.Context) error {
 
 // Invalidate handles a 401: if the ticket in use was adopted from the
 // persisted cache and no request has succeeded with it yet, it is stale (e.g.
-// the server's auth key changed). Drop it from memory, stop consulting the
-// cache for this provider (so a failed keyring delete can't hand the same
-// ticket back), delete the cache entry only if it still holds that ticket
-// (another process may have stored a fresh one), and report true so the
-// caller retries once.
+// the server's auth key changed). Mark that exact ticket as rejected, drop it
+// from memory, stop consulting the cache for this provider, and report true so
+// the caller retries once. A per-ticket marker cannot erase a newer replacement
+// published by a concurrent renewal.
 func (t *TicketProvider) Invalidate() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if !t.fromCache {
 		return false
 	}
-	used := t.ticket
+	rejectCachedTicket(t.Cache, t.ticket)
 	t.clear()
 	t.skipCache = true
-	if t.Cache != nil {
-		if c, ok := t.Cache.Load(); ok && c.Ticket == used {
-			t.Cache.Delete()
-		}
-	}
 	return true
 }
 
@@ -267,10 +283,13 @@ func (t *TicketProvider) login(ctx context.Context, useCache bool) error {
 		}
 		if age >= 0 && age < ticketLifetime {
 			err := t.renew(ctx, t.ticket)
-			if err == nil || !rejected(err) {
+			if err == nil {
 				// Renewed, or a transient failure (5xx, network): the
 				// current ticket is still valid, keep using it and try
 				// renewing again on the next request.
+				return nil
+			}
+			if !rejected(err) {
 				return nil
 			}
 		}
@@ -300,7 +319,13 @@ func (t *TicketProvider) login(ctx context.Context, useCache bool) error {
 					adopt() // transient failure: the cached ticket is still valid
 					return nil
 				}
+				if confirmsRejectedTicket(err) {
+					rejectCachedTicket(t.Cache, c.Ticket)
+				}
 				t.tfaChain = false
+			case age >= ticketLifetime:
+				// Expiration is already checked on every load; don't persist a
+				// server-rejection marker without a renewal rejection.
 			}
 		}
 	}
@@ -336,22 +361,17 @@ func (t *TicketProvider) login(ctx context.Context, useCache bool) error {
 	}
 	t.set(res.cookies, res.csrf, res.ticket, t.clock())
 	t.tfaChain = t.tfa
-	switch {
-	case t.tfa:
-		t.save()
-	case t.Cache != nil:
-		// A plain password login supersedes any persisted TFA ticket for
-		// this user (e.g. TFA was removed): don't let a stale one win later.
-		if _, ok := t.Cache.Load(); ok {
-			t.Cache.Delete()
-		}
+	if t.tfa {
+		// The one-time code has already produced a usable in-memory ticket.
+		// Persistence is best-effort so a cache lock cannot fail this request.
+		_ = t.save(ctx)
 	}
 	return nil
 }
 
-// rejected reports whether a renewal failure means the ticket itself is no
-// good (an auth/permission rejection, or a TFA challenge instead of a
-// ticket), as opposed to a transient server or network problem.
+// rejected reports whether renewal should abandon the ticket for this request
+// (an auth/permission response or a TFA challenge), rather than keep it after a
+// transient server or network problem. Marker persistence is narrower below.
 func rejected(err error) bool {
 	if errors.Is(err, errRenewChallenge) {
 		return true
@@ -363,7 +383,41 @@ func rejected(err error) bool {
 	return false
 }
 
+// confirmsRejectedTicket is narrower than rejected: a generic HTTP 401 or
+// permission response is not enough to prove that the cached ticket itself is
+// invalid. A renewal that returns a fresh TFA challenge is explicit evidence
+// that the ticket was not accepted as a reusable ticket.
+func confirmsRejectedTicket(err error) bool {
+	return errors.Is(err, errRenewChallenge)
+}
+
 var errRenewChallenge = errors.New("renewal answered with a TFA challenge")
+
+// ErrTicketRedirectRefused indicates that the credential endpoint responded
+// with a redirect. It intentionally carries no Location value, which may
+// contain credentials or other sensitive query parameters.
+var ErrTicketRedirectRefused = errors.New("ticket login: refusing to follow redirect")
+
+type refusingTicketRedirectRoundTripper struct {
+	base http.RoundTripper
+}
+
+func (t refusingTicketRedirectRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.base.RoundTrip(req)
+	if err != nil {
+		return resp, err
+	}
+	switch resp.StatusCode {
+	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther,
+		http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+		if resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		return nil, ErrTicketRedirectRefused
+	default:
+		return resp, nil
+	}
+}
 
 // renew trades a still-valid ticket for a fresh one (no TFA involved) and,
 // for a TFA-derived ticket, persists the result. Caller holds t.mu.
@@ -380,7 +434,9 @@ func (t *TicketProvider) renew(ctx context.Context, ticket string) error {
 	}
 	t.set(res.cookies, res.csrf, res.ticket, t.clock())
 	if t.tfaChain {
-		t.save()
+		// A routine renewal has already produced a usable in-memory ticket, so
+		// cache lock contention must not fail the authenticated request.
+		_ = t.save(ctx)
 	}
 	return nil
 }
@@ -424,16 +480,40 @@ func (t *TicketProvider) clear() {
 	t.fromCache, t.tfaChain = false, false
 }
 
+type ticketCachePersistenceError struct{ err error }
+
+func (e *ticketCachePersistenceError) Error() string { return e.err.Error() }
+func (e *ticketCachePersistenceError) Unwrap() error { return e.err }
+
 // save persists the current ticket. Caller holds t.mu.
-func (t *TicketProvider) save() {
+func (t *TicketProvider) save(ctx context.Context) error {
 	if t.Cache == nil || t.ticket == "" {
-		return
+		return nil
 	}
 	c := CachedTicket{User: t.user, Ticket: t.ticket, CSRF: t.csrf, Issued: t.issued}
 	for _, ck := range t.cookies {
 		c.Cookies = append(c.Cookies, CachedCookie{Name: ck.Name, Value: ck.Value})
 	}
+	if cache, ok := t.Cache.(ContextTicketCache); ok {
+		if err := cache.SaveContext(ctx, c); err != nil {
+			if IsTicketCacheLockError(err) {
+				return &ticketCachePersistenceError{err: fmt.Errorf("ticket cache persistence failed: %w", err)}
+			}
+			// The cache is best-effort when its backend is unavailable. The
+			// bounded lock failure above remains distinguishable to direct save
+			// callers; request-time login ignores it after installing a usable ticket.
+			return nil
+		}
+		return nil
+	}
 	t.Cache.Save(c)
+	return nil
+}
+
+func rejectCachedTicket(cache TicketCache, ticket string) {
+	if rejector, ok := cache.(TicketRejector); ok {
+		rejector.Reject(ticket)
+	}
 }
 
 // post issues one POST /access/ticket. Errors carry nothing the server sent
@@ -449,6 +529,14 @@ func (t *TicketProvider) post(ctx context.Context, form url.Values) (ticketResul
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	resp, err := t.client.Do(req)
 	if err != nil {
+		if resp != nil {
+			if resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			if resp.StatusCode >= http.StatusMultipleChoices && resp.StatusCode < http.StatusBadRequest {
+				return res, ErrTicketRedirectRefused
+			}
+		}
 		return res, fmt.Errorf("ticket login: %w", err)
 	}
 	defer resp.Body.Close()

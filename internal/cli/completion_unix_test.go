@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/ciroiriarte/pve-cli/internal/config"
 )
 
@@ -32,7 +34,7 @@ func TestCompleteFIFOConfigWithinBudget(t *testing.T) {
 	isolateCache(t)
 	t.Setenv("PVE_CLI_COMPLETION_TIMEOUT", "200ms")
 	fifo := filepath.Join(t.TempDir(), "config.yaml")
-	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+	if err := unix.Mkfifo(fifo, 0o600); err != nil {
 		t.Skipf("mkfifo: %v", err)
 	}
 	t.Setenv("PVE_CLI_CONFIG", fifo)

@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/ciroiriarte/pve-cli/internal/config"
@@ -19,10 +20,15 @@ func captureStderr(t *testing.T, fn func()) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	os.Stderr = w
-	fn()
-	w.Close()
-	os.Stderr = old
+	defer func() { _ = r.Close() }()
+	func() {
+		os.Stderr = w
+		defer func() {
+			_ = w.Close()
+			os.Stderr = old
+		}()
+		fn()
+	}()
 	b, _ := io.ReadAll(r)
 	return string(b)
 }
@@ -47,7 +53,20 @@ const loginFP = "sha256:AB"
 
 func loginKeyringSecret(t *testing.T, profile string) string {
 	t.Helper()
-	v, err := keyring.Get(keyringService, profile)
+	f, err := config.Load(config.DefaultPath())
+	if err != nil {
+		t.Fatalf("load profile config: %v", err)
+	}
+	p, ok := f.Profiles[profile]
+	if !ok {
+		t.Fatalf("profile %q not found in config", profile)
+	}
+	const keyringPrefix = "keyring://pve-cli.credentials/"
+	if !strings.HasPrefix(p.Auth.SecretRef, keyringPrefix) {
+		t.Fatalf("profile %q secret_ref = %q, want prefix %q", profile, p.Auth.SecretRef, keyringPrefix)
+	}
+	account := strings.TrimPrefix(p.Auth.SecretRef, keyringPrefix)
+	v, err := keyring.Get(keyringCredentialService, account)
 	if err != nil {
 		t.Fatalf("keyring get: %v", err)
 	}
@@ -178,6 +197,19 @@ func TestGlobalTokenSecretRef(t *testing.T) {
 // #39: `--token-secret -` with blank stdin must not save an empty credential.
 func TestAuthLoginRejectsEmptyStdinSecret(t *testing.T) {
 	keyring.MockInit()
+	originalStore := storeLoginCredential
+	var generatedWrites atomic.Int32
+	var emptySecretWrites atomic.Int32
+	storeLoginCredential = func(service, account, secret string) error {
+		if service == keyringCredentialService {
+			generatedWrites.Add(1)
+			if secret == "" {
+				emptySecretWrites.Add(1)
+			}
+		}
+		return originalStore(service, account, secret)
+	}
+	t.Cleanup(func() { storeLoginCredential = originalStore })
 	t.Setenv("PVE_CLI_CONFIG", filepath.Join(t.TempDir(), "config.yaml"))
 	withStdin(t, "\n")
 
@@ -187,8 +219,11 @@ func TestAuthLoginRejectsEmptyStdinSecret(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "empty credential") {
 		t.Fatalf("expected empty-credential error, got %v", err)
 	}
-	if _, kerr := keyring.Get(keyringService, "empty"); kerr == nil {
-		t.Error("an empty credential was stored in the keyring")
+	if got := generatedWrites.Load(); got != 0 {
+		t.Errorf("empty stdin attempted %d generated keyring credential writes", got)
+	}
+	if got := emptySecretWrites.Load(); got != 0 {
+		t.Errorf("empty stdin attempted %d empty-secret keyring writes", got)
 	}
 }
 
