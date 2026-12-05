@@ -767,7 +767,7 @@ func TestLoginCredentialLockIsSharedAcrossProcessesAndTMPDIRValues(t *testing.T)
 }
 
 func TestLoginCredentialLockFallsBackFromForeignOwnedCandidateAndKeepsSharedPath(t *testing.T) {
-	current, err := user.Current()
+	current, err := currentLoginOSUserIdentity()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -817,7 +817,7 @@ func TestLoginCredentialLockCandidateSetIsSharedAcrossProcesses(t *testing.T) {
 		indexEnv = "PC_LOGIN_LOCK_CANDIDATE_INDEX"
 	)
 	if os.Getenv(probeEnv) == "1" {
-		current, err := user.Current()
+		current, err := currentLoginOSUserIdentity()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -836,7 +836,7 @@ func TestLoginCredentialLockCandidateSetIsSharedAcrossProcesses(t *testing.T) {
 		return
 	}
 
-	current, err := user.Current()
+	current, err := currentLoginOSUserIdentity()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -940,7 +940,7 @@ func TestLoginCredentialLockRejectsPrecreatedForeignOwnedDirectory(t *testing.T)
 	if runtime.GOOS != "windows" && runtime.GOOS != "linux" && runtime.GOOS != "darwin" && runtime.GOOS != "freebsd" && runtime.GOOS != "openbsd" && runtime.GOOS != "netbsd" && runtime.GOOS != "dragonfly" && runtime.GOOS != "solaris" && runtime.GOOS != "aix" && runtime.GOOS != "illumos" {
 		t.Skip("OS-specific lock-directory ownership verification is unavailable")
 	}
-	current, err := user.Current()
+	current, err := currentLoginOSUserIdentity()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -971,7 +971,7 @@ func TestLoginCredentialLockRejectsPrecreatedForeignOwnedDirectory(t *testing.T)
 }
 
 func TestLoginCredentialLockIgnoresUnavailableHomeAndUsesPrivateTempDir(t *testing.T) {
-	current, err := user.Current()
+	current, err := currentLoginOSUserIdentity()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1303,7 +1303,7 @@ func TestAuthLoginWithExplicitConfigWhenUserConfigDirUnavailable(t *testing.T) {
 func TestAuthLoginWithExplicitConfigWhenAccountHomeIsUnavailable(t *testing.T) {
 	keyring.MockInit()
 	previousCurrentUser := currentLoginOSUser
-	current, err := user.Current()
+	current, err := currentLoginOSUserIdentity()
 	if err != nil {
 		t.Fatal(err)
 	}

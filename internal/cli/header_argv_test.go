@@ -71,6 +71,38 @@ func TestInvalidGlobalHeaderFailsBeforeNetworkRequest(t *testing.T) {
 	}
 }
 
+func TestSensitiveGlobalHeaderWarningPrecedesLaterValidationError(t *testing.T) {
+	withTempConfig(t)
+	t.Setenv("PVE_CLI_PROFILE", "")
+	t.Setenv("PVE_CLI_CONTEXT", "")
+	t.Setenv("PVE_CLI_HEADERS", "")
+	const secret = "header-warning-secret-7194"
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write([]byte(`{"data":{}}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	var runErr error
+	stderr := captureStderr(t, func() {
+		_, runErr = runCLI(t, "--server", srv.URL, "--token-id", "u@pam!cli", "--token-secret-ref", "env:PC_TEST_SECRET",
+			"--header", "X-API-Key: "+secret, "--header", "not-a-header", "raw", "version")
+	})
+	if runErr == nil || !strings.Contains(runErr.Error(), "malformed header line") {
+		t.Fatalf("invalid later --header error = %v, want malformed-header validation", runErr)
+	}
+	if got := strings.Count(stderr, "credential-like custom header values supplied on argv"); got != 1 {
+		t.Errorf("credential-like header warning count = %d, want 1: %q", got, stderr)
+	}
+	if strings.Contains(stderr, secret) {
+		t.Errorf("warning exposed credential-like header value: %q", stderr)
+	}
+	if got := hits.Load(); got != 0 {
+		t.Errorf("invalid --header sent %d network requests before failing", got)
+	}
+}
+
 func TestSensitiveConfigHeaderSetArgvWarnsWithoutExposingValue(t *testing.T) {
 	path := withTempConfig(t)
 	t.Setenv("PVE_CLI_PROFILE", "")

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -71,7 +72,7 @@ func TestCompletionCachePrunesOnlyWhenEveryDatasetExpired(t *testing.T) {
 		compTags:   {At: now, Items: []compEntry{{ID: "fresh-tag"}}},
 	})
 
-	pruneExpiredCompletionCacheFiles(filepath.Join(cacheRoot, "pve-cli"), now)
+	pruneExpiredCompletionCacheFilesWithClock(filepath.Join(cacheRoot, "pve-cli"), func() time.Time { return now })
 	if _, err := os.Stat(path); err != nil {
 		t.Fatalf("cache file with an unexpired sibling dataset was removed: %v", err)
 	}
@@ -90,7 +91,7 @@ func TestCompletionCachePrunesOnlyWhenEveryDatasetExpired(t *testing.T) {
 		compGuests: {At: expired, Items: []compEntry{{ID: "100"}}},
 		compTags:   {At: expired, Items: []compEntry{{ID: "old-tag"}}},
 	})
-	pruneExpiredCompletionCacheFiles(filepath.Join(cacheRoot, "pve-cli"), time.Now())
+	pruneExpiredCompletionCacheFilesWithClock(filepath.Join(cacheRoot, "pve-cli"), time.Now)
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Errorf("fully expired cache file still exists (stat error %v)", err)
 	}
@@ -127,7 +128,7 @@ func TestCompletionCachePruningIgnoresRelativeDirectories(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	pruneExpiredCompletionCacheFiles(relativeDir, time.Now())
+	pruneExpiredCompletionCacheFilesWithClock(relativeDir, time.Now)
 	if _, err := os.Stat(path); err != nil {
 		t.Fatalf("relative cache directory was pruned: %v", err)
 	}
@@ -239,6 +240,81 @@ func TestCompletionCachePruneThrottlePersistsAcrossProcesses(t *testing.T) {
 	}
 }
 
+func TestCompletionPruneStampAtomicReplacePreservesPreviousOnFailure(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lock, ok := lockCompletionCache(dir)
+	if !ok {
+		t.Fatal("could not acquire completion publication lock")
+	}
+	defer lock.Unlock()
+	previous := time.Unix(1_700_000_000, 123)
+	if !writeCompletionPruneStamp(dir, previous, "completion-old.json") {
+		t.Fatal("could not write initial prune stamp")
+	}
+	path := filepath.Join(dir, completionPruneStampName)
+	previousBytes, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	originalRename := renameCompletionPruneStamp
+	renameCompletionPruneStamp = func(string, string) error { return errors.New("simulated interrupted publication") }
+	t.Cleanup(func() { renameCompletionPruneStamp = originalRename })
+	if writeCompletionPruneStamp(dir, previous.Add(time.Hour), "completion-new.json") {
+		t.Fatal("stamp publication unexpectedly succeeded")
+	}
+	gotBytes, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotBytes) != string(previousBytes) {
+		t.Errorf("failed publication changed prior stamp: got %s, want %s", gotBytes, previousBytes)
+	}
+	if gotTime, gotCursor, valid := readCompletionPruneStamp(dir); !valid || !gotTime.Equal(previous) || gotCursor != "completion-old.json" {
+		t.Errorf("prior stamp after failed publication = (%v, %q, %t)", gotTime, gotCursor, valid)
+	}
+}
+
+func TestCompletionPruneClockIsReadAfterPublicationLock(t *testing.T) {
+	for _, mode := range []string{"prune", "throttled"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.Chmod(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			locked := false
+			originalTry := tryCompletionCacheLock
+			tryCompletionCacheLock = func(lock *flock.Flock) (bool, error) {
+				acquired, err := originalTry(lock)
+				if acquired {
+					locked = true
+				}
+				return acquired, err
+			}
+			t.Cleanup(func() { tryCompletionCacheLock = originalTry })
+			clockCalled := false
+			clock := func() time.Time {
+				clockCalled = true
+				if !locked {
+					t.Error("prune clock was read before acquiring the publication lock")
+				}
+				return time.Now()
+			}
+			if mode == "prune" {
+				pruneExpiredCompletionCacheFilesWithClock(dir, clock)
+			} else {
+				maybePruneExpiredCompletionCacheFilesWithClock(dir, clock)
+			}
+			if !clockCalled {
+				t.Error("prune clock was not read")
+			}
+		})
+	}
+}
+
 func TestCompletionCachePruneCursorReachesFilesPastFreshBatch(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0o700); err != nil {
@@ -264,11 +340,11 @@ func TestCompletionCachePruneCursorReachesFilesPastFreshBatch(t *testing.T) {
 	expired := filepath.Join(dir, "completion-zz.json")
 	writeExpiredCompletionFile(t, expired, now)
 
-	maybePruneExpiredCompletionCacheFiles(dir, now)
+	maybePruneExpiredCompletionCacheFilesWithClock(dir, func() time.Time { return now })
 	if _, err := os.Stat(expired); err != nil {
 		t.Fatalf("first bounded batch unexpectedly visited late file: %v", err)
 	}
-	maybePruneExpiredCompletionCacheFiles(dir, now.Add(completionPruneInterval+time.Second))
+	maybePruneExpiredCompletionCacheFilesWithClock(dir, func() time.Time { return now.Add(completionPruneInterval + time.Second) })
 	if _, err := os.Stat(expired); !os.IsNotExist(err) {
 		t.Fatalf("prune cursor starved the expired file after fresh entries: %v", err)
 	}
@@ -301,7 +377,7 @@ func TestCompletionCachePruneCursorAdvancesPastFreshBatch(t *testing.T) {
 	expired := filepath.Join(dir, "completion-zzzz.json")
 	writeExpiredCompletionFile(t, expired, now)
 
-	maybePruneExpiredCompletionCacheFiles(dir, now)
+	maybePruneExpiredCompletionCacheFilesWithClock(dir, func() time.Time { return now })
 	if _, err := os.Stat(expired); err != nil {
 		t.Fatalf("first bounded batch unexpectedly reached the later file: %v", err)
 	}
@@ -310,7 +386,7 @@ func TestCompletionCachePruneCursorAdvancesPastFreshBatch(t *testing.T) {
 	for _, path := range earlyPaths {
 		writeFresh(path, secondSweep.Add(-time.Second))
 	}
-	maybePruneExpiredCompletionCacheFiles(dir, secondSweep)
+	maybePruneExpiredCompletionCacheFilesWithClock(dir, func() time.Time { return secondSweep })
 	if _, err := os.Stat(expired); !os.IsNotExist(err) {
 		t.Fatalf("prune cursor was starved by the refreshed first batch: %v", err)
 	}
@@ -376,7 +452,7 @@ func TestCompletionCacheProcessHelper(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		maybePruneExpiredCompletionCacheFiles(dir, time.Unix(0, nanos))
+		maybePruneExpiredCompletionCacheFilesWithClock(dir, func() time.Time { return time.Unix(0, nanos) })
 	default:
 		t.Fatalf("unknown completion helper mode %q", mode)
 	}

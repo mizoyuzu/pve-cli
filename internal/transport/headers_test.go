@@ -11,19 +11,23 @@ import (
 )
 
 func TestCustomHeadersOnGetAndPost(t *testing.T) {
-	var methods []string
-	var gotHeaderNames []string
+	type observedRequest struct {
+		method        string
+		headerNames   []string
+		customHeader  string
+		authorization string
+	}
+	gotRequests := make(chan observedRequest, 2)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		methods = append(methods, r.Method)
-		if got := r.Header.Get("X-Mixed-Case"); got != "custom-value" {
-			t.Errorf("%s custom header = %q", r.Method, got)
-		}
-		if got := r.Header.Get("Authorization"); got != "PVEAPIToken=u@pam!c=secret" {
-			t.Errorf("%s Authorization = %q; custom headers must not override auth", r.Method, got)
+		observed := observedRequest{
+			method:        r.Method,
+			customHeader:  r.Header.Get("X-Mixed-Case"),
+			authorization: r.Header.Get("Authorization"),
 		}
 		for name := range r.Header {
-			gotHeaderNames = append(gotHeaderNames, name)
+			observed.headerNames = append(observed.headerNames, name)
 		}
+		gotRequests <- observed
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"data":null}`))
 	}))
@@ -47,15 +51,28 @@ func TestCustomHeadersOnGetAndPost(t *testing.T) {
 	if _, err := client.DoRaw(context.Background(), &Request{Method: http.MethodPost, Path: "/headers", Form: url.Values{"a": {"b"}}}); err != nil {
 		t.Fatalf("POST: %v", err)
 	}
-	if len(methods) != 2 || methods[0] != http.MethodGet || methods[1] != http.MethodPost {
-		t.Errorf("methods = %v, want GET and POST", methods)
-	}
-	for _, name := range gotHeaderNames {
-		if name == "X-Mixed-Case" {
-			return
+	for i, wantMethod := range []string{http.MethodGet, http.MethodPost} {
+		got := <-gotRequests
+		if got.method != wantMethod {
+			t.Errorf("request %d method = %q, want %q", i+1, got.method, wantMethod)
+		}
+		if got.customHeader != "custom-value" {
+			t.Errorf("%s custom header = %q", got.method, got.customHeader)
+		}
+		if got.authorization != "PVEAPIToken=u@pam!c=secret" {
+			t.Errorf("%s Authorization = %q; custom headers must not override auth", got.method, got.authorization)
+		}
+		canonical := false
+		for _, name := range got.headerNames {
+			if name == "X-Mixed-Case" {
+				canonical = true
+				break
+			}
+		}
+		if !canonical {
+			t.Errorf("custom header name was not canonicalized; received names %v", got.headerNames)
 		}
 	}
-	t.Errorf("custom header name was not canonicalized; received names %v", gotHeaderNames)
 }
 
 func TestClientPreservesBasePathAndCustomHeader(t *testing.T) {
@@ -120,9 +137,9 @@ func TestClientPreservesEscapedBasePath(t *testing.T) {
 }
 
 func TestNewHTTPClientCarriesCustomHeaders(t *testing.T) {
-	var got string
+	gotHeader := make(chan string, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		got = r.Header.Get("X-Login-Proxy")
+		gotHeader <- r.Header.Get("X-Login-Proxy")
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer srv.Close()
@@ -136,7 +153,7 @@ func TestNewHTTPClientCarriesCustomHeaders(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
-	if got != "required" {
+	if got := <-gotHeader; got != "required" {
 		t.Errorf("ticket-login HTTP client header = %q, want required", got)
 	}
 }

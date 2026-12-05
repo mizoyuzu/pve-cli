@@ -4,14 +4,24 @@ package cli
 
 import (
 	"os"
-	"os/user"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
 
+func TestCurrentLoginOSUserIdentityUsesNumericUID(t *testing.T) {
+	current, err := currentLoginOSUserIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := strconv.Itoa(os.Getuid()); current == nil || current.Uid != want {
+		t.Fatalf("current login identity = %#v, want numeric UID %q", current, want)
+	}
+}
+
 func TestLoginCredentialSystemLockRootIgnoresRuntimeDirectoryAvailability(t *testing.T) {
-	current, err := user.Current()
+	current, err := currentLoginOSUserIdentity()
 	if err != nil {
 		t.Fatal(err)
 	}

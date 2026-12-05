@@ -56,11 +56,7 @@ func GetValue(path, dotted string) (string, error) {
 		cur = next
 	}
 	if isAggregateValue(cur) {
-		if strings.EqualFold(keys[len(keys)-1], "headers") {
-			cur = redactHeaderValues(cur)
-		} else {
-			cur = redactAggregateValue(cur)
-		}
+		cur = redactAggregateValueAt(cur, keys)
 	}
 	return fmt.Sprintf("%v", cur), nil
 }
@@ -95,11 +91,19 @@ func SetValue(path, dotted, value string) (clearedHeaders bool, err error) {
 }
 
 func isProfileHeadersPath(keys []string) bool {
-	return len(keys) >= 3 && keys[0] == "profiles" && keys[1] != "" && keys[2] == "headers"
+	return len(keys) >= 3 && keys[0] == "profiles" && keys[1] != "" && strings.EqualFold(keys[2], "headers")
 }
 
 func isProfileHeadersServerPath(keys []string) bool {
-	return len(keys) >= 3 && keys[0] == "profiles" && keys[1] != "" && keys[2] == "headers_server"
+	return len(keys) >= 3 && keys[0] == "profiles" && keys[1] != "" && strings.EqualFold(keys[2], "headers_server")
+}
+
+func isExactProfileHeadersPath(keys []string) bool {
+	return len(keys) == 3 && keys[0] == "profiles" && keys[1] != "" && strings.EqualFold(keys[2], "headers")
+}
+
+func isExactProfileHeadersServerPath(keys []string) bool {
+	return len(keys) == 3 && keys[0] == "profiles" && keys[1] != "" && strings.EqualFold(keys[2], "headers_server")
 }
 
 func isProfileEndpointPath(keys []string) bool {
@@ -221,19 +225,26 @@ func isAggregateValue(value any) bool {
 }
 
 func redactAggregateValue(value any) any {
+	return redactAggregateValueAt(value, nil)
+}
+
+func redactAggregateValueAt(value any, path []string) any {
+	if isExactProfileHeadersPath(path) {
+		return redactHeaderValues(value)
+	}
+	if isExactProfileHeadersServerPath(path) {
+		return sanitizeEndpointValue(value)
+	}
 	switch aggregate := value.(type) {
 	case map[string]any:
 		redacted := make(map[string]any, len(aggregate))
 		for key, child := range aggregate {
+			childPath := appendConfigPath(path, key)
 			switch {
 			case strings.EqualFold(key, "secret") && hasSecretValue(child):
 				redacted[key] = "***redacted***"
-			case strings.EqualFold(key, "headers"):
-				redacted[key] = redactHeaderValues(child)
-			case strings.EqualFold(key, "headers_server"):
-				redacted[key] = sanitizeEndpointValue(child)
 			default:
-				redacted[key] = redactAggregateValue(child)
+				redacted[key] = redactAggregateValueAt(child, childPath)
 			}
 		}
 		return redacted
@@ -241,27 +252,31 @@ func redactAggregateValue(value any) any {
 		redacted := make(map[any]any, len(aggregate))
 		for key, child := range aggregate {
 			name, isString := key.(string)
+			childPath := appendConfigPath(path, fmt.Sprint(key))
 			switch {
 			case isString && strings.EqualFold(name, "secret") && hasSecretValue(child):
 				redacted[key] = "***redacted***"
-			case isString && strings.EqualFold(name, "headers"):
-				redacted[key] = redactHeaderValues(child)
-			case isString && strings.EqualFold(name, "headers_server"):
-				redacted[key] = sanitizeEndpointValue(child)
 			default:
-				redacted[key] = redactAggregateValue(child)
+				redacted[key] = redactAggregateValueAt(child, childPath)
 			}
 		}
 		return redacted
 	case []any:
 		redacted := make([]any, len(aggregate))
 		for i, child := range aggregate {
-			redacted[i] = redactAggregateValue(child)
+			redacted[i] = redactAggregateValueAt(child, path)
 		}
 		return redacted
 	default:
 		return value
 	}
+}
+
+func appendConfigPath(path []string, key string) []string {
+	result := make([]string, len(path)+1)
+	copy(result, path)
+	result[len(path)] = key
+	return result
 }
 
 func sanitizeEndpointValue(value any) any {

@@ -31,15 +31,31 @@ func NewHTTPClient(tlsConf TLSConfig, timeout time.Duration, headers ...http.Hea
 	if timeout == 0 {
 		timeout = 30 * time.Second
 	}
-	var rt http.RoundTripper = &http.Transport{TLSClientConfig: cfg}
-	if len(headers) > 0 && len(headers[0]) > 0 {
-		rt = headerRoundTripper{base: rt, headers: cloneHeader(headers[0])}
-	}
-	return &http.Client{
+	client := &http.Client{
 		Timeout:       timeout,
-		Transport:     rt,
+		Transport:     &http.Transport{TLSClientConfig: cfg},
 		CheckRedirect: refuseRedirect,
-	}, nil
+	}
+	if len(headers) > 0 {
+		client = WithHeaders(client, headers[0])
+	}
+	return client, nil
+}
+
+// WithHeaders returns a shallow client copy whose transport applies custom
+// headers using the production wrapper. The underlying transport is preserved;
+// callers can configure it (for example, to route a test dial) before wrapping.
+func WithHeaders(client *http.Client, headers http.Header) *http.Client {
+	if client == nil || len(headers) == 0 {
+		return client
+	}
+	clientCopy := *client
+	base := clientCopy.Transport
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	clientCopy.Transport = headerRoundTripper{base: base, headers: cloneHeader(headers)}
+	return &clientCopy
 }
 
 type headerRoundTripper struct {

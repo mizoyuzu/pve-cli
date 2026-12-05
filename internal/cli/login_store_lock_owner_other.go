@@ -8,6 +8,8 @@ import (
 	"os/user"
 )
 
+func currentLoginOSUserIdentity() (*user.User, error) { return user.Current() }
+
 func loginCredentialSystemLockRoots(_ *user.User, _ string) ([]string, error) {
 	return nil, fmt.Errorf("stable system lock roots are unsupported on this platform")
 }

@@ -30,17 +30,22 @@ func NewTicketVerificationHTTPClientRouter(target *httptest.Server, wantAddress 
 func TicketVerificationHTTPClientFactory[T any](
 	router *TicketVerificationHTTPClientRouter,
 	newClient func(T, time.Duration, ...http.Header) (*http.Client, error),
+	applyHeaders func(*http.Client, http.Header) *http.Client,
 ) func(T, time.Duration, ...http.Header) (*http.Client, error) {
 	return func(tlsConfig T, timeout time.Duration, headers ...http.Header) (*http.Client, error) {
 		client, err := newClient(tlsConfig, timeout)
 		if err != nil {
 			return nil, err
 		}
-		return router.Route(client, headers...)
+		return router.Route(client, applyHeaders, headers...)
 	}
 }
 
-func (r *TicketVerificationHTTPClientRouter) Route(client *http.Client, headers ...http.Header) (*http.Client, error) {
+func (r *TicketVerificationHTTPClientRouter) Route(
+	client *http.Client,
+	applyHeaders func(*http.Client, http.Header) *http.Client,
+	headers ...http.Header,
+) (*http.Client, error) {
 	base, ok := client.Transport.(*http.Transport)
 	if !ok {
 		return nil, fmt.Errorf("ticket verification test transport has unexpected type %T", client.Transport)
@@ -56,10 +61,12 @@ func (r *TicketVerificationHTTPClientRouter) Route(client *http.Client, headers 
 		return (&net.Dialer{}).DialContext(ctx, network, r.target.Listener.Addr().String())
 	}
 	clientCopy := *client
-	if len(headers) > 0 && len(headers[0]) > 0 {
-		clientCopy.Transport = testHeaderRoundTripper{base: routed, headers: headers[0].Clone()}
-	} else {
-		clientCopy.Transport = routed
+	clientCopy.Transport = routed
+	if len(headers) > 0 {
+		if applyHeaders == nil {
+			return nil, fmt.Errorf("ticket verification test header wrapper is unavailable")
+		}
+		return applyHeaders(&clientCopy, headers[0]), nil
 	}
 	return &clientCopy, nil
 }
@@ -68,30 +75,4 @@ func (r *TicketVerificationHTTPClientRouter) DialedAddresses() []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]string(nil), r.dialed...)
-}
-
-// testHeaderRoundTripper mirrors transport's header wrapper while allowing the
-// underlying transport to dial the local test server.
-type testHeaderRoundTripper struct {
-	base    http.RoundTripper
-	headers http.Header
-}
-
-func (rt testHeaderRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	clone := req.Clone(req.Context())
-	clone.Header = req.Header.Clone()
-	for name, values := range rt.headers {
-		if len(values) == 0 {
-			continue
-		}
-		clone.Header.Del(name)
-		for i, value := range values {
-			if i == 0 {
-				clone.Header.Set(name, value)
-			} else {
-				clone.Header.Add(name, value)
-			}
-		}
-	}
-	return rt.base.RoundTrip(clone)
 }

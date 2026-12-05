@@ -395,6 +395,32 @@ func TestTicketLoginAndRuntimeCarryCustomHeaders(t *testing.T) {
 	}
 }
 
+func TestTicketVerificationRouterUsesProductionHeaderWrapper(t *testing.T) {
+	gotHeader := make(chan string, 1)
+	target := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotHeader <- r.Header.Get("X-Route")
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer target.Close()
+	router := testenv.NewTicketVerificationHTTPClientRouter(target, "route.example:443")
+	factory := testenv.TicketVerificationHTTPClientFactory(router, transport.NewHTTPClient, transport.WithHeaders)
+	client, err := factory(transport.TLSConfig{Insecure: true}, time.Second, http.Header{"X-Route": {"proxy-a"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Get("https://route.example/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if got := <-gotHeader; got != "proxy-a" {
+		t.Errorf("routed request header = %q, want proxy-a", got)
+	}
+	if got := router.DialedAddresses(); len(got) != 1 || got[0] != "route.example:443" {
+		t.Errorf("routed dial addresses = %v, want [route.example:443]", got)
+	}
+}
+
 func TestAuthLoginChangedServerSkipsAndClearsSavedHeaders(t *testing.T) {
 	totpEnv(t)
 	noTTY(t)
@@ -502,7 +528,7 @@ func TestAuthLoginProviderOverrideVerifiesWithoutDifferentProviderHeaders(t *tes
 	certHash := sha256.Sum256(serverCert)
 	fingerprint := "sha256:" + hex.EncodeToString(certHash[:])
 	router := testenv.NewTicketVerificationHTTPClientRouter(ts.Server, "same.example:443")
-	restoreHTTPClientFactory := provider.SetTicketVerificationHTTPClientFactoryForTest(testenv.TicketVerificationHTTPClientFactory(router, transport.NewHTTPClient))
+	restoreHTTPClientFactory := provider.SetTicketVerificationHTTPClientFactoryForTest(testenv.TicketVerificationHTTPClientFactory(router, transport.NewHTTPClient, transport.WithHeaders))
 	t.Cleanup(restoreHTTPClientFactory)
 	path := config.DefaultPath()
 	if err := config.Save(path, &config.File{
@@ -589,7 +615,7 @@ func TestAuthLoginRedirectWarningDoesNotExposeLocationQuery(t *testing.T) {
 	certHash := sha256.Sum256(source.TLS.Certificates[0].Certificate[0])
 	fingerprint := "sha256:" + hex.EncodeToString(certHash[:])
 	router := testenv.NewTicketVerificationHTTPClientRouter(source, "same.example:443")
-	restoreClientFactory := provider.SetTicketVerificationHTTPClientFactoryForTest(testenv.TicketVerificationHTTPClientFactory(router, transport.NewHTTPClient))
+	restoreClientFactory := provider.SetTicketVerificationHTTPClientFactoryForTest(testenv.TicketVerificationHTTPClientFactory(router, transport.NewHTTPClient, transport.WithHeaders))
 	t.Cleanup(restoreClientFactory)
 
 	args := []string{"auth", "login", "https://same.example", "--profile", "redirect",
@@ -631,7 +657,7 @@ func TestAuthLoginMalformedRedirectLocationDoesNotExposeQuery(t *testing.T) {
 	certHash := sha256.Sum256(source.TLS.Certificates[0].Certificate[0])
 	fingerprint := "sha256:" + hex.EncodeToString(certHash[:])
 	router := testenv.NewTicketVerificationHTTPClientRouter(source, "same.example:443")
-	restoreClientFactory := provider.SetTicketVerificationHTTPClientFactoryForTest(testenv.TicketVerificationHTTPClientFactory(router, transport.NewHTTPClient))
+	restoreClientFactory := provider.SetTicketVerificationHTTPClientFactoryForTest(testenv.TicketVerificationHTTPClientFactory(router, transport.NewHTTPClient, transport.WithHeaders))
 	t.Cleanup(restoreClientFactory)
 
 	args := []string{"auth", "login", "https://same.example", "--profile", "malformed-redirect",
@@ -989,16 +1015,18 @@ func TestAuthLoginPreservesOrBindsSavedHeaderEndpoint(t *testing.T) {
 
 func TestAuthLoginReloadsHeadersBeforeSaving(t *testing.T) {
 	for _, tc := range []struct {
-		name            string
-		headers         config.Headers
-		emptyHeaders    bool
-		initialServer   string
-		reloadedServer  string
-		removeHeader    bool
-		rebindSkipped   bool
-		invalidHeader   bool
-		wantRouteWarn   bool
-		wantCommitError string
+		name                string
+		headers             config.Headers
+		emptyHeaders        bool
+		initialServer       string
+		reloadedServer      string
+		reloadedProvider    string
+		removeHeader        bool
+		rebindSkipped       bool
+		normalizeDuplicates bool
+		invalidHeader       bool
+		wantRouteWarn       bool
+		wantCommitError     string
 	}{
 		{name: "changed unverified route aborts", removeHeader: true, wantCommitError: "saved header route changed during login"},
 		{name: "concurrent endpoint changed elsewhere aborts", emptyHeaders: true, initialServer: "https://before.example:8006", reloadedServer: "https://elsewhere.example:8006", wantCommitError: "saved header route changed during login"},
@@ -1006,6 +1034,8 @@ func TestAuthLoginReloadsHeadersBeforeSaving(t *testing.T) {
 		{name: "concurrent endpoint matching verified route is accepted", emptyHeaders: true, initialServer: "https://before.example:8006", reloadedServer: "verified", wantCommitError: ""},
 		{name: "unchanged route is quiet"},
 		{name: "case-duplicate committed headers use normalized route", headers: config.Headers{"X-Login-Route": "discarded", "x-login-route": "remove-me"}},
+		{name: "case-duplicate saved headers normalize before reloaded comparison", headers: config.Headers{"X-Login-Route": "discarded", "x-login-route": "remove-me"}, normalizeDuplicates: true},
+		{name: "concurrent provider change aborts unverified route", reloadedProvider: "pdm", wantCommitError: "saved header route changed during login"},
 		{name: "invalid concurrently committed headers abort before save", invalidHeader: true, wantCommitError: `profile "tfa" headers: invalid header name`},
 		{name: "rebound skipped route aborts safely", rebindSkipped: true, wantCommitError: "saved header route changed during login"},
 	} {
@@ -1079,7 +1109,7 @@ func TestAuthLoginReloadsHeadersBeforeSaving(t *testing.T) {
 				t.Fatal("ticket verification did not reach the server")
 			}
 			var authSnapshot config.AuthConfig
-			if tc.removeHeader || tc.rebindSkipped || tc.invalidHeader || tc.reloadedServer != "" {
+			if tc.removeHeader || tc.rebindSkipped || tc.normalizeDuplicates || tc.invalidHeader || tc.reloadedServer != "" || tc.reloadedProvider != "" {
 				f, err := config.Load(path)
 				if err != nil {
 					t.Fatal(err)
@@ -1093,6 +1123,12 @@ func TestAuthLoginReloadsHeadersBeforeSaving(t *testing.T) {
 				}
 				if tc.invalidHeader {
 					profile.Headers = config.Headers{"Bad Header": "not-sent"}
+				}
+				if tc.normalizeDuplicates {
+					profile.Headers = config.Headers{"X-Login-Route": "remove-me"}
+				}
+				if tc.reloadedProvider != "" {
+					profile.Provider = tc.reloadedProvider
 				}
 				if tc.reloadedServer == "verified" {
 					profile.Server = ts.URL

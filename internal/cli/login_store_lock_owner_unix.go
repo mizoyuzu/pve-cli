@@ -29,6 +29,10 @@ func loginCredentialSystemLockRoots(current *user.User, runtimeCandidate string)
 	return selectLoginCredentialSystemLockRoots(candidates, verifyUnixSharedTempDirectory)
 }
 
+func currentLoginOSUserIdentity() (*user.User, error) {
+	return &user.User{Uid: strconv.Itoa(os.Getuid())}, nil
+}
+
 func linuxLoginCredentialSystemLockRoots(current *user.User, _ string) ([]string, error) {
 	if current == nil {
 		return nil, fmt.Errorf("stable OS user ID is unavailable")

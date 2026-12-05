@@ -15,6 +15,10 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+func currentLoginOSUserIdentity() (*user.User, error) {
+	return user.Current()
+}
+
 func loginCredentialSystemLockRoots(current *user.User, _ string) ([]string, error) {
 	if current == nil || strings.TrimSpace(current.Uid) == "" {
 		return nil, fmt.Errorf("identify OS user for login lock: stable user ID is unavailable")

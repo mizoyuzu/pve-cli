@@ -313,11 +313,7 @@ func warnSensitiveHeaderArgv(name string) bool {
 }
 
 func warnSensitiveHeaderArgvLine(line, source string) bool {
-	rawName, _, ok := strings.Cut(line, ":")
-	if !ok {
-		return false
-	}
-	name, err := config.CanonicalHeaderName(strings.TrimSpace(rawName), source)
+	name, _, err := config.ParseHeaderLine(line, source)
 	if err != nil {
 		return false
 	}
@@ -656,7 +652,10 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 			ticketCached := false
 			if auth.Type == "ticket" {
 				existing := f.Profiles[profile]
-				ticketVerificationInitialSavedRoute = savedLoginHeaderRoute(existing)
+				ticketVerificationInitialSavedRoute, err = savedLoginHeaderRoute(profile, existing)
+				if err != nil {
+					return err
+				}
 				profileHeaders := existing.Headers
 				if len(profileHeaders) > 0 && !config.HeadersMatch(existing, provider, server) {
 					config.WarnProfileHeadersSkipped(stderrWriter(), profile, profileHeadersEndpoint(existing), server)
@@ -713,7 +712,10 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 							return err
 						}
 					}
-					reloadedSavedRoute := savedLoginHeaderRoute(existing)
+					reloadedSavedRoute, err := savedLoginHeaderRoute(profile, existing)
+					if err != nil {
+						return err
+					}
 					if !sameLoginHeaderRoute(reloadedSavedRoute, ticketVerificationInitialSavedRoute) {
 						if !ticketVerification.Verified || !sameLoginHeaderRoute(reloadedSavedRoute, ticketVerificationEffectiveRoute) {
 							return fmt.Errorf("saved header route changed during login and differs from the route verified; re-run `pc auth login` to verify the current route before committing credentials")
@@ -780,7 +782,7 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 			if err != nil {
 				if ticketVerification.Verified && ticketVerification.TFA {
 					if ticketCached {
-						return fmt.Errorf("ticket verification succeeded and a route-scoped TFA ticket was cached, but the profile commit failed: %w; recover without another TFA code by rerunning `pc auth login` non-interactively with the same profile, provider, server, TLS settings, and effective header route, clearing PVE_CLI_OTP and omitting --otp/--otp-ref (see docs/configuration.md#recovering-a-verified-login-after-a-profile-commit-failure)", err)
+						return fmt.Errorf("ticket verification succeeded and a route-scoped TFA ticket was cached, but the profile commit failed: %w; the offline recovery command only saves/selects a profile and does not continue or verify this refused commit; restore the exact verified profile, provider, server, TLS settings, and effective header route before rerunning `pc auth login` non-interactively with PVE_CLI_OTP cleared and --otp/--otp-ref omitted (later commands can reuse the ticket only if that route selects it; see docs/configuration.md#recovering-a-verified-login-after-a-profile-commit-failure)", err)
 					}
 					return fmt.Errorf("ticket verification succeeded, but the profile commit failed and the route-scoped TFA ticket could not be cached: %w", err)
 				}
@@ -838,27 +840,42 @@ func normalizedHeaderEndpoint(provider, server string) string {
 }
 
 type loginHeaderRoute struct {
+	provider           string
 	endpoint           string
 	headersFingerprint string
 }
 
 func newLoginHeaderRoute(provider, server string, headers config.Headers) loginHeaderRoute {
+	provider = canonicalLoginProvider(provider)
 	return loginHeaderRoute{
+		provider:           provider,
 		endpoint:           normalizedHeaderEndpoint(provider, server),
 		headersFingerprint: config.HeadersFingerprint(headers),
 	}
 }
 
-func savedLoginHeaderRoute(profile config.Profile) loginHeaderRoute {
+func savedLoginHeaderRoute(profileName string, profile config.Profile) (loginHeaderRoute, error) {
 	headers := profile.Headers
 	if len(headers) > 0 && !config.HeadersMatch(profile, profile.Provider, profile.Server) {
 		headers = nil
 	}
-	return newLoginHeaderRoute(profile.Provider, profile.Server, headers)
+	normalized, err := config.NormalizeHeaders(headers, fmt.Sprintf("profile %q headers", profileName))
+	if err != nil {
+		return loginHeaderRoute{}, err
+	}
+	return newLoginHeaderRoute(profile.Provider, profile.Server, normalized), nil
 }
 
 func sameLoginHeaderRoute(a, b loginHeaderRoute) bool {
-	return a.endpoint == b.endpoint && a.headersFingerprint == b.headersFingerprint
+	return a.provider == b.provider && a.endpoint == b.endpoint && a.headersFingerprint == b.headersFingerprint
+}
+
+func canonicalLoginProvider(provider string) string {
+	provider = strings.ToLower(strings.TrimSpace(provider))
+	if provider == "" {
+		return "pve"
+	}
+	return provider
 }
 
 func profileHeadersEndpoint(profile config.Profile) string {

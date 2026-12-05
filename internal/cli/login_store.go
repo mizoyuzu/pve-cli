@@ -44,7 +44,7 @@ var deleteLoginCredential = keyring.Delete
 
 // currentLoginOSUser is replaced in tests to simulate an unavailable home
 // directory without changing the process-wide OS account.
-var currentLoginOSUser = user.Current
+var currentLoginOSUser = currentLoginOSUserIdentity
 
 // loginCredentialLockDirectoryOwnerCheck is a test seam for simulating a
 // foreign-owned per-user lock directory while exercising fallback selection.
@@ -418,11 +418,11 @@ func loginConfigFileLockPath(path string) (string, error) {
 	if strings.TrimSpace(path) == "" {
 		return "", fmt.Errorf("config path is empty")
 	}
-	absolute, err := filepath.Abs(path)
+	absolute, err := absoluteLoginConfigPath(path)
 	if err != nil {
 		return "", fmt.Errorf("resolve config path for locking: %w", err)
 	}
-	canonical, err := resolveLoginConfigPath(filepath.Clean(absolute))
+	canonical, err := resolveLoginConfigPath(absolute)
 	if err != nil {
 		return "", err
 	}
@@ -434,26 +434,57 @@ func loginConfigFileLockPath(path string) (string, error) {
 }
 
 func resolveLoginConfigPath(path string) (string, error) {
-	current := filepath.Clean(path)
-	var suffix []string
-	for {
-		resolved, err := filepath.EvalSymlinks(current)
-		if err == nil {
-			for i := len(suffix) - 1; i >= 0; i-- {
-				resolved = filepath.Join(resolved, suffix[i])
-			}
-			return filepath.Clean(resolved), nil
-		}
-		if !os.IsNotExist(err) {
-			return "", fmt.Errorf("resolve config path for locking: %w", err)
-		}
-		parent := filepath.Dir(current)
-		if parent == current {
-			return filepath.Clean(path), nil
-		}
-		suffix = append(suffix, filepath.Base(current))
-		current = parent
+	absolute, err := absoluteLoginConfigPath(path)
+	if err != nil {
+		return "", err
 	}
+	volume := filepath.VolumeName(absolute)
+	remaining := strings.TrimPrefix(absolute, volume)
+	if filepath.Separator == '\\' {
+		remaining = strings.ReplaceAll(remaining, "/", `\`)
+	}
+	current := volume + string(filepath.Separator)
+	for _, part := range strings.Split(remaining, string(filepath.Separator)) {
+		switch part {
+		case "", ".":
+			continue
+		case "..":
+			parent := filepath.Dir(current)
+			if parent != current {
+				current = parent
+			}
+		default:
+			candidate := filepath.Join(current, part)
+			resolved, err := filepath.EvalSymlinks(candidate)
+			if err == nil {
+				current = resolved
+				continue
+			}
+			if !os.IsNotExist(err) {
+				return "", fmt.Errorf("resolve config path for locking: %w", err)
+			}
+			current = candidate
+		}
+	}
+	return filepath.Clean(current), nil
+}
+
+func absoluteLoginConfigPath(path string) (string, error) {
+	if filepath.IsAbs(path) {
+		return path, nil
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return "", fmt.Errorf("resolve current directory for config lock: %w", err)
+	}
+	volume := filepath.VolumeName(path)
+	if volume != "" {
+		if !strings.EqualFold(volume, filepath.VolumeName(cwd)) {
+			return filepath.Abs(path)
+		}
+		path = strings.TrimPrefix(path, volume)
+	}
+	return cwd + string(filepath.Separator) + path, nil
 }
 
 func isLoginCredentialLockContention(err error) bool {

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -234,6 +235,60 @@ func runConfigLockWorker(t *testing.T) {
 		return config.Save(path, f)
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestLoginConfigFileLockPathResolvesSymlinkBeforeDotDot(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation may require elevated privileges on Windows")
+	}
+	base := t.TempDir()
+	realDir := filepath.Join(base, "real")
+	nestedDir := filepath.Join(realDir, "nested")
+	if err := os.MkdirAll(nestedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(nestedDir, link); err != nil {
+		t.Fatal(err)
+	}
+	configTarget := filepath.Join(realDir, "config.yaml")
+	if err := config.Save(configTarget, &config.File{}); err != nil {
+		t.Fatal(err)
+	}
+	aliasedPath := link + string(filepath.Separator) + ".." + string(filepath.Separator) + "config.yaml"
+	lockPath, err := loginConfigFileLockPath(aliasedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(realDir, ".config.yaml.pve-cli.lock")
+	if lockPath != want {
+		t.Fatalf("lock path = %q, want sibling lock %q for resolved config %q", lockPath, want, configTarget)
+	}
+	if err := config.Save(aliasedPath, &config.File{CurrentContext: "resolved"}); err != nil {
+		t.Fatalf("save through symlink/.. config path: %v", err)
+	}
+	f, err := config.Load(configTarget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.CurrentContext != "resolved" {
+		t.Errorf("writer resolved config to a different target: current_context = %q", f.CurrentContext)
+	}
+}
+
+func TestLoginConfigFileLockPathSupportsNonexistentConfig(t *testing.T) {
+	base := t.TempDir()
+	path := filepath.Join(base, "new", "config.yaml")
+	lockPath, err := loginConfigFileLockPath(path)
+	if err != nil {
+		t.Fatalf("lock path for missing config: %v", err)
+	}
+	if want := filepath.Join(filepath.Dir(path), ".config.yaml.pve-cli.lock"); lockPath != want {
+		t.Errorf("missing config lock path = %q, want %q", lockPath, want)
+	}
+	if err := config.Save(path, &config.File{CurrentContext: "initialized"}); err != nil {
+		t.Fatalf("initialize config after lock path creation: %v", err)
 	}
 }
 

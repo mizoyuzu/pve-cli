@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -308,6 +309,106 @@ func TestGetValueRedactsAggregateSecretsAndSensitiveHeaders(t *testing.T) {
 	}
 	if want := "https://route-user:route-password@pve.example/gateway?token=route-query-secret#route-fragment-secret"; got != want {
 		t.Errorf("explicit headers_server leaf = %q, want the requested scalar value", got)
+	}
+}
+
+func TestGetValueRedactionUsesFullProfilePath(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	contents := []byte(`other:
+  headers:
+    X-API-Key: unrelated-api-key
+profiles:
+  123:
+    headers:
+      X-API-Key: numeric-profile-secret
+  headers:
+    headers:
+      X-API-Key: profile-header-secret
+      X-Project-Route: gateway
+    headers_server: "https://route-user:route-password@proxy.example/gateway?token=route-query-secret"
+    extra:
+      headers:
+        X-API-Key: unrelated-nested-secret
+  Home:
+    Headers:
+      X-API-Key: case-variant-header-secret
+`)
+	if err := os.WriteFile(path, contents, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := GetValue(path, "profiles")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{"profile-header-secret", "numeric-profile-secret", "route-user", "route-password", "route-query-secret"} {
+		if strings.Contains(got, secret) {
+			t.Errorf("aggregate profiles read leaked %q: %s", secret, got)
+		}
+	}
+	for _, want := range []string{"***redacted***", "gateway", "https://proxy.example/gateway", "unrelated-nested-secret"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("aggregate profiles read omitted %q: %s", want, got)
+		}
+	}
+
+	got, err = GetValue(path, "other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(got, "unrelated-api-key") {
+		t.Errorf("non-profile headers were redacted: %s", got)
+	}
+	got, err = GetValue(path, "profiles.Home.Headers")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(got, "case-variant-header-secret") || !strings.Contains(got, "***redacted***") {
+		t.Errorf("case-variant profile header was not redacted: %s", got)
+	}
+	if _, err := SetValue(path, "profiles.Home.Headers.Authorization", "replacement"); err == nil || !strings.Contains(err.Error(), "pc config header set") {
+		t.Errorf("case-variant config set error = %v, want managed-header guidance", err)
+	}
+
+	got, err = GetValue(path, "profiles.headers.headers_server")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "https://route-user:route-password@proxy.example/gateway?token=route-query-secret"; got != want {
+		t.Errorf("explicit headers_server scalar = %q, want %q", got, want)
+	}
+}
+
+func TestRedactAggregateValueSupportsBothYAMLMapForms(t *testing.T) {
+	for name, value := range map[string]any{
+		"string map": map[string]any{
+			"profiles": map[string]any{
+				"headers": map[string]any{
+					"headers":        map[string]any{"X-API-Key": "string-map-secret"},
+					"headers_server": "https://user:pass@example.test/path?token=string-map-query",
+				},
+			},
+		},
+		"any map": map[any]any{
+			"profiles": map[any]any{
+				"headers": map[any]any{
+					"headers":        map[any]any{"X-API-Key": "any-map-secret"},
+					"headers_server": "https://user:pass@example.test/path?token=any-map-query",
+				},
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := fmt.Sprintf("%v", redactAggregateValueAt(value, nil))
+			for _, secret := range []string{"string-map-secret", "any-map-secret", "user:pass", "string-map-query", "any-map-query"} {
+				if strings.Contains(got, secret) {
+					t.Errorf("aggregate redaction leaked %q: %s", secret, got)
+				}
+			}
+			if !strings.Contains(got, "***redacted***") || !strings.Contains(got, "https://example.test/path") {
+				t.Errorf("aggregate redaction missed actual profile fields: %s", got)
+			}
+		})
 	}
 }
 

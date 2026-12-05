@@ -122,6 +122,8 @@ var tryCompletionCacheLock = func(lock *flock.Flock) (bool, error) {
 	return lock.TryLock()
 }
 
+var renameCompletionPruneStamp = os.Rename
+
 type completionPruneStamp struct {
 	UnixNano int64  `json:"unix_nano"`
 	Cursor   string `json:"cursor,omitempty"`
@@ -286,7 +288,7 @@ func loadCompletion(ctx context.Context, ov config.Overrides, set string) (compR
 		}
 	}
 	if path != "" {
-		maybePruneExpiredCompletionCacheFiles(filepath.Dir(path), time.Now())
+		maybePruneExpiredCompletionCacheFiles(filepath.Dir(path))
 	}
 
 	ov.Warn = io.Discard
@@ -317,21 +319,11 @@ func loadCompletion(ctx context.Context, ov config.Overrides, set string) (compR
 // pruneExpiredCompletionCacheFiles removes only trusted cache files whose
 // every data set is expired. A fresh sibling set keeps the file, while the
 // requested set still has its own TTL check in loadCompletion below.
-func pruneExpiredCompletionCacheFiles(dir string, now time.Time) {
-	if dir == "" || !filepath.IsAbs(dir) || !cacheDirSafe(dir) {
-		return
-	}
-	completionCacheMu.Lock()
-	defer completionCacheMu.Unlock()
-	lock, ok := lockCompletionCache(dir)
-	if !ok {
-		return
-	}
-	defer lock.Unlock()
-	_, _ = pruneExpiredCompletionCacheFilesLocked(dir, now, "")
+func pruneExpiredCompletionCacheFiles(dir string) {
+	pruneExpiredCompletionCacheFilesWithClock(dir, time.Now)
 }
 
-func maybePruneExpiredCompletionCacheFiles(dir string, now time.Time) {
+func pruneExpiredCompletionCacheFilesWithClock(dir string, now func() time.Time) {
 	if dir == "" || !filepath.IsAbs(dir) || !cacheDirSafe(dir) {
 		return
 	}
@@ -342,13 +334,33 @@ func maybePruneExpiredCompletionCacheFiles(dir string, now time.Time) {
 		return
 	}
 	defer lock.Unlock()
-	lastPruned, cursor, ok := readCompletionPruneStamp(dir)
-	if !ok || (!lastPruned.IsZero() && now.Sub(lastPruned) < completionPruneInterval) {
+	sweepTime := now()
+	_, _ = pruneExpiredCompletionCacheFilesLocked(dir, sweepTime, "")
+}
+
+func maybePruneExpiredCompletionCacheFiles(dir string) {
+	maybePruneExpiredCompletionCacheFilesWithClock(dir, time.Now)
+}
+
+func maybePruneExpiredCompletionCacheFilesWithClock(dir string, now func() time.Time) {
+	if dir == "" || !filepath.IsAbs(dir) || !cacheDirSafe(dir) {
 		return
 	}
-	nextCursor, completed := pruneExpiredCompletionCacheFilesLocked(dir, now, cursor)
+	completionCacheMu.Lock()
+	defer completionCacheMu.Unlock()
+	lock, ok := lockCompletionCache(dir)
+	if !ok {
+		return
+	}
+	defer lock.Unlock()
+	sweepTime := now()
+	lastPruned, cursor, ok := readCompletionPruneStamp(dir)
+	if !ok || (!lastPruned.IsZero() && sweepTime.Sub(lastPruned) < completionPruneInterval) {
+		return
+	}
+	nextCursor, completed := pruneExpiredCompletionCacheFilesLocked(dir, sweepTime, cursor)
 	if completed {
-		_ = writeCompletionPruneStamp(dir, now, nextCursor)
+		_ = writeCompletionPruneStamp(dir, sweepTime, nextCursor)
 	}
 }
 
@@ -469,21 +481,49 @@ func writeCompletionPruneStamp(dir string, now time.Time, cursor string) bool {
 	if err != nil || len(b) > completionPruneStampMax {
 		return false
 	}
-	f, err := openCompletionCoordinationFile(filepath.Join(dir, completionPruneStampName), true)
+	if !cacheDirSafe(dir) {
+		return false
+	}
+	path := filepath.Join(dir, completionPruneStampName)
+	if info, err := os.Lstat(path); err == nil {
+		if !cacheFileTrusted(info) {
+			return false
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	tmp, err := os.CreateTemp(dir, ".completion-pruned-*")
 	if err != nil {
 		return false
 	}
-	defer f.Close()
-	if err := f.Truncate(0); err != nil {
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
 		return false
 	}
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
+	if _, err := tmp.Write(b); err != nil {
+		_ = tmp.Close()
 		return false
 	}
-	if _, err := f.Write(b); err != nil {
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
 		return false
 	}
-	return f.Sync() == nil
+	if err := tmp.Close(); err != nil {
+		return false
+	}
+	if !cacheDirSafe(dir) {
+		return false
+	}
+	if info, err := os.Lstat(path); err == nil {
+		if !cacheFileTrusted(info) {
+			return false
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	return renameCompletionPruneStamp(tmpPath, path) == nil
 }
 
 func openCompletionCoordinationFile(path string, create bool) (*os.File, error) {

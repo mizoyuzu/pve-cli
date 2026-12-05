@@ -324,8 +324,16 @@ route changes still commit only after the existing checks pass.
 #### Recovering a verified login after a profile-commit failure
 
 Use these steps only if `auth login` reports that the TFA ticket was cached but
-saving the profile failed. Do not send the TFA or recovery code again. Retry the
-profile save offline, without `--otp` or `--otp-ref`, and with stdin
+saving the profile failed. Do not send the TFA or recovery code again. The
+command below only saves and selects a profile offline; it does not continue or
+verify the refused commit. A cached ticket is reusable only when a later command
+resolves the exact provider, endpoint, and effective header route that was
+verified. If a concurrent route edit caused the refusal, first restore and
+confirm that exact verified profile route rather than accepting the concurrent
+provider, endpoint, or header change. Do not assume this command will select the
+cached ticket if the restored route does not match it.
+
+Then save the profile offline, without `--otp` or `--otp-ref`, and with stdin
 non-interactive so the command cannot prompt for another code:
 
 ```sh
@@ -340,11 +348,12 @@ was used. `</dev/null` makes stdin non-interactive; the password ref prevents a
 password prompt.
 If its effective route included `--header` or `PVE_CLI_HEADERS` overrides, pass
 the same header values again (and keep using them on subsequent commands) so the
-cached ticket's route matches. Ensure the selected profile's persisted headers
-and endpoint also match the verified route; if restoring saved headers, select
-the profile explicitly with `pc --profile "$PROFILE" config header set 'Name: value'`
-for each header before retrying. The offline login commits/selects the
-profile without contacting the ticket endpoint. Later commands must still
+cached ticket's route matches. Ensure the selected profile's provider, endpoint,
+and persisted headers also match the verified route; if restoring saved headers,
+select the profile explicitly with
+`pc --profile "$PROFILE" config header set 'Name: value'` for each header before
+retrying. The offline login commits/selects the profile without contacting the
+ticket endpoint. Later commands must still
 resolve that same profile and exact route (for example, use `--profile "$PROFILE"`
 if another profile/context is selected) for the cached ticket to be reused.
 
