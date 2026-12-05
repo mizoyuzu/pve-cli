@@ -628,14 +628,13 @@ func TestAuthLoginFallsBackInlineWhenCredentialSetFailsAfterCandidateCheck(t *te
 	}
 }
 
-func TestAuthLoginRetiresUnsharedPreviousKeyringEntry(t *testing.T) {
+func TestAuthLoginRetainsUnsharedPreviousKeyringEntry(t *testing.T) {
 	for _, tc := range []struct {
-		name         string
-		shared       bool
-		wantRetained bool
+		name   string
+		shared bool
 	}{
-		{name: "unshared legacy entry is retired"},
-		{name: "entry referenced by another profile is kept", shared: true, wantRetained: true},
+		{name: "unshared legacy entry is retained"},
+		{name: "entry referenced by another profile is retained", shared: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			keyring.MockInit()
@@ -667,11 +666,8 @@ func TestAuthLoginRetiresUnsharedPreviousKeyringEntry(t *testing.T) {
 			}
 
 			got, err := keyring.Get("pve-cli", "lab")
-			if tc.wantRetained && (err != nil || got != "old-secret") {
+			if err != nil || got != "old-secret" {
 				t.Errorf("previous credential (shared=%t) = %q, %v; want old-secret retained", tc.shared, got, err)
-			}
-			if !tc.wantRetained && !errors.Is(err, keyring.ErrNotFound) {
-				t.Errorf("unshared previous credential = %q, %v; want it retired", got, err)
 			}
 		})
 	}

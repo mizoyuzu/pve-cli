@@ -182,17 +182,16 @@ func TestKeyringTicketCacheRejectsOnlyTheExactTicket(t *testing.T) {
 	}
 	cache.Save(CachedTicket{User: "u@pam", Ticket: "T1"})
 	if got, ok := cache.Load(); !ok || got.Ticket != "T1" {
-		t.Fatalf("saving T1 as a new ticket did not clear its old marker: %+v, %t", got, ok)
+		t.Fatalf("saving T1 after replacing its prior slot must leave it loadable: %+v, %t", got, ok)
 	}
 	cache.Reject("T1")
 	cache.Save(CachedTicket{User: "u@pam", Ticket: "T1"})
-	if got, ok := cache.Load(); !ok || got.Ticket != "T1" {
-		t.Fatalf("saving the same ticket did not clear its rejection marker: %+v, %t", got, ok)
+	if _, ok := cache.Load(); ok {
+		t.Fatal("saving the exact rejected ticket cleared its marker")
 	}
-	if _, err := keyring.Get(ticketRejectionService, account); !errors.Is(err, keyring.ErrNotFound) {
-		t.Errorf("saving the same ticket did not clear its marker: %v", err)
+	if _, err := keyring.Get(ticketRejectionService, account); err != nil {
+		t.Errorf("saving the exact rejected ticket removed its marker: %v", err)
 	}
-	cache.Reject("T1")
 	cache.Delete()
 	if _, err := keyring.Get(ticketRejectionService, account); !errors.Is(err, keyring.ErrNotFound) {
 		t.Errorf("deleting the slot did not clear T1's marker: %v", err)
@@ -299,37 +298,86 @@ func TestKeyringTicketCacheDeleteKeepsMarkerWhenSlotDeleteFails(t *testing.T) {
 	}
 }
 
+func TestKeyringTicketCacheSavePreservesRejectionRecordedAfterPublication(t *testing.T) {
+	cache := NewKeyringTicketCache("svc", "pve", "https://h", "u@pam", "route")
+	entries := make(map[[2]string]string)
+	key := func(service, account string) [2]string { return [2]string{service, account} }
+	get := func(service, account string) (string, error) {
+		value, ok := entries[key(service, account)]
+		if !ok {
+			return "", keyring.ErrNotFound
+		}
+		return value, nil
+	}
+	set := func(service, account, value string) error {
+		entries[key(service, account)] = value
+		return nil
+	}
+	delete := func(service, account string) error {
+		delete(entries, key(service, account))
+		return nil
+	}
+
+	cache.save(CachedTicket{User: "u@pam", Ticket: "T1"}, get, set, delete)
+	cache.save(CachedTicket{User: "u@pam", Ticket: "T2"}, get, func(service, account, value string) error {
+		if err := set(service, account, value); err != nil {
+			return err
+		}
+		if service == cache.Service && account == cache.Key {
+			// Interleave Reject(T2) after Save published T2 but before it cleans
+			// the preceding T1 marker.
+			cache.reject("T2", get, set, delete)
+		}
+		return nil
+	}, delete)
+
+	if got, ok := entries[key(ticketRejectionService, cache.rejectionAccount("T2"))]; !ok || got != "rejected" {
+		t.Fatalf("Save erased the post-publication T2 rejection marker: %q, %t", got, ok)
+	}
+	if _, ok := cache.load(get); ok {
+		t.Fatal("Load returned T2 after its post-publication rejection")
+	}
+}
+
 func TestKeyringTicketCacheLoadRereadsReplacementAfterRejectedMarker(t *testing.T) {
 	for _, tc := range []struct {
 		name                string
 		replacement         string
 		oldRejected         bool
 		replacementRejected bool
+		cleanupRace         bool
 		wantTicket          string
 		wantReplacementMark bool
-		wantReread          bool
+		wantSlotReads       int
 	}{
-		{name: "unmarked ticket uses one slot read", replacement: `{"user":"u@pam","ticket":"T1"}`, wantTicket: "T1"},
-		{name: "unmarked replacement", replacement: `{"user":"u@pam","ticket":"T2"}`, oldRejected: true, wantTicket: "T2", wantReplacementMark: true, wantReread: true},
-		{name: "rejected replacement", replacement: `{"user":"u@pam","ticket":"T2"}`, oldRejected: true, replacementRejected: true, wantReplacementMark: true, wantReread: true},
-		{name: "unchanged ticket", replacement: `{"user":"u@pam","ticket":"T1"}`, oldRejected: true, wantReread: true},
-		{name: "replacement races marker cleanup", replacement: `{"user":"u@pam","ticket":"T2"}`, oldRejected: true, wantTicket: "T2", wantReplacementMark: true, wantReread: true},
+		{name: "unchanged unmarked ticket", replacement: `{"user":"u@pam","ticket":"T1"}`, wantTicket: "T1", wantSlotReads: 2},
+		{name: "unmarked replacement", replacement: `{"user":"u@pam","ticket":"T2"}`, oldRejected: true, wantTicket: "T2", wantReplacementMark: true, wantSlotReads: 3},
+		{name: "rejected replacement", replacement: `{"user":"u@pam","ticket":"T2"}`, oldRejected: true, replacementRejected: true, wantReplacementMark: true, wantSlotReads: 3},
+		{name: "unchanged rejected ticket", replacement: `{"user":"u@pam","ticket":"T1"}`, oldRejected: true, wantSlotReads: 2},
+		{name: "replacement races marker cleanup", replacement: `{"user":"u@pam","ticket":"T2"}`, oldRejected: true, cleanupRace: true, wantTicket: "T2", wantReplacementMark: true, wantSlotReads: 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cache := NewKeyringTicketCache("svc", "pve", "https://h", "u@pam", "route")
 			slotReads := 0
 			markerReads := map[string]int{}
+			slotValue := `{"user":"u@pam","ticket":"T1"}`
 			get := func(service, account string) (string, error) {
 				if service == cache.Service {
 					slotReads++
-					if slotReads == 1 {
-						return `{"user":"u@pam","ticket":"T1"}`, nil
-					}
-					return tc.replacement, nil
+					return slotValue, nil
 				}
 				markerReads[account]++
-				if (tc.oldRejected && account == cache.rejectionAccount("T1")) ||
-					(tc.replacementRejected && account == cache.rejectionAccount("T2")) {
+				if tc.cleanupRace && account == cache.rejectionAccount("T1") {
+					// A concurrent Save publishes T2 and removes T1's marker just
+					// after Load read T1 but before it reads that marker.
+					slotValue = tc.replacement
+					return "", keyring.ErrNotFound
+				}
+				if tc.oldRejected && account == cache.rejectionAccount("T1") {
+					slotValue = tc.replacement
+					return "rejected", nil
+				}
+				if tc.replacementRejected && account == cache.rejectionAccount("T2") {
 					return "rejected", nil
 				}
 				return "", keyring.ErrNotFound
@@ -343,19 +391,11 @@ func TestKeyringTicketCacheLoadRereadsReplacementAfterRejectedMarker(t *testing.
 			} else if !ok || got.Ticket != tc.wantTicket {
 				t.Fatalf("Load = %+v, %t, want replacement %q", got, ok, tc.wantTicket)
 			}
-			wantSlotReads := 1
-			if tc.wantReread {
-				wantSlotReads++
+			if slotReads != tc.wantSlotReads {
+				t.Errorf("slot reads = %d, want %d", slotReads, tc.wantSlotReads)
 			}
-			if slotReads != wantSlotReads {
-				t.Errorf("slot reads = %d, want %d", slotReads, wantSlotReads)
-			}
-			wantOldMarkerReads := 1
-			if tc.wantReread && strings.Contains(tc.replacement, `"ticket":"T1"`) {
-				wantOldMarkerReads++
-			}
-			if markerReads[cache.rejectionAccount("T1")] != wantOldMarkerReads {
-				t.Errorf("old-ticket marker reads = %d, want %d", markerReads[cache.rejectionAccount("T1")], wantOldMarkerReads)
+			if markerReads[cache.rejectionAccount("T1")] != 1 {
+				t.Errorf("old-ticket marker reads = %d, want 1", markerReads[cache.rejectionAccount("T1")])
 			}
 			if tc.wantReplacementMark && markerReads[cache.rejectionAccount("T2")] != 1 {
 				t.Errorf("replacement marker reads = %d, want 1", markerReads[cache.rejectionAccount("T2")])

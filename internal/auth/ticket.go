@@ -378,15 +378,12 @@ func rejected(err error) bool {
 	return false
 }
 
-// confirmsRejectedTicket is narrower than rejected: a permission failure is
-// enough to fall back for this request, but it does not prove that the cached
-// ticket itself is invalid and must not poison later cache loads.
+// confirmsRejectedTicket is narrower than rejected: a generic HTTP 401 or
+// permission response is not enough to prove that the cached ticket itself is
+// invalid. A renewal that returns a fresh TFA challenge is explicit evidence
+// that the ticket was not accepted as a reusable ticket.
 func confirmsRejectedTicket(err error) bool {
-	if errors.Is(err, errRenewChallenge) {
-		return true
-	}
-	var ae *protocol.APIError
-	return errors.As(err, &ae) && ae.Kind == protocol.KindAuth && ae.StatusCode == http.StatusUnauthorized
+	return errors.Is(err, errRenewChallenge)
 }
 
 var errRenewChallenge = errors.New("renewal answered with a TFA challenge")

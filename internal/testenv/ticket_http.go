@@ -7,11 +7,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"time"
 )
 
 // TicketVerificationHTTPClientRouter routes an HTTPS client's transport to an
-// httptest server while retaining custom headers. Keep this helper free of
-// production-package imports: all package TestMain functions use testenv.
+// httptest server while retaining custom headers. The factory below builds the
+// real TLS-configured transport so integration tests don't replace it in CLI.
 type TicketVerificationHTTPClientRouter struct {
 	target      *httptest.Server
 	wantAddress string
@@ -21,6 +22,22 @@ type TicketVerificationHTTPClientRouter struct {
 
 func NewTicketVerificationHTTPClientRouter(target *httptest.Server, wantAddress string) *TicketVerificationHTTPClientRouter {
 	return &TicketVerificationHTTPClientRouter{target: target, wantAddress: wantAddress}
+}
+
+// TicketVerificationHTTPClientFactory builds the real TLS-configured client
+// used by provider verification, then routes its transport to an httptest
+// server without changing TLS or custom-header behavior in CLI tests.
+func TicketVerificationHTTPClientFactory[T any](
+	router *TicketVerificationHTTPClientRouter,
+	newClient func(T, time.Duration, ...http.Header) (*http.Client, error),
+) func(T, time.Duration, ...http.Header) (*http.Client, error) {
+	return func(tlsConfig T, timeout time.Duration, headers ...http.Header) (*http.Client, error) {
+		client, err := newClient(tlsConfig, timeout)
+		if err != nil {
+			return nil, err
+		}
+		return router.Route(client, headers...)
+	}
 }
 
 func (r *TicketVerificationHTTPClientRouter) Route(client *http.Client, headers ...http.Header) (*http.Client, error) {

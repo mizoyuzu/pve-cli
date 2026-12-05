@@ -529,14 +529,17 @@ func newAuthCmd(a *app) *cobra.Command {
 
 func newAuthLoginCmd(a *app) *cobra.Command {
 	var tokenID, secret, secretRef, user, password, passwordRef, otp, otpRef, profile, fingerprint, provider string
-	var insecure bool
+	var insecure, noKeyring bool
 	cmd := &cobra.Command{
 		Use:   "login <server-url>",
 		Short: "Store a credential (API token or user/password) as a profile",
 		Long: "Writes a profile + context, storing the credential in the OS keyring.\n" +
 			"If an unused account is confirmed but the keyring write fails, the credential\n" +
 			"is stored inline in the config file; if the account cannot be checked, login\n" +
-			"aborts rather than risking an overwrite or plaintext fallback.\n\n" +
+			"aborts rather than risking an overwrite or plaintext fallback. Replaced\n" +
+			"keyring entries are retained because other configs or applications may use them.\n" +
+			"For token auth only, --no-keyring explicitly saves a supplied env:NAME reference\n" +
+			"without making any keyring calls.\n\n" +
 			"Choose one auth method:\n" +
 			"  --token-id <user@realm!name>   API token (recommended; non-interactive)\n" +
 			"  --user <user@realm>            ticket auth (prompts for the password)\n\n" +
@@ -573,6 +576,14 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 			if (tokenID == "") == (user == "") {
 				return fmt.Errorf("provide exactly one of --token-id (token auth) or --user (ticket auth)")
 			}
+			if noKeyring {
+				if tokenID == "" {
+					return fmt.Errorf("--no-keyring is supported only with token auth")
+				}
+				if !strings.HasPrefix(secretRef, "env:") || strings.TrimPrefix(secretRef, "env:") == "" {
+					return fmt.Errorf("--no-keyring requires --token-secret-ref env:NAME; keyring:// refs and plaintext secrets are not supported")
+				}
+			}
 			// Refuse a cleartext (non-loopback http) server up front: ticket
 			// login would send the password and TFA code over it, and runtime
 			// refuses it for every auth type anyway.
@@ -594,6 +605,9 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 			var err error
 			if tokenID != "" {
 				cred, err = loginSecret(secret, secretRef, "--token-secret", "Token secret: ")
+				if noKeyring {
+					auth.SecretRef = secretRef
+				}
 			} else {
 				auth = config.AuthConfig{Type: "ticket", User: user}
 				cred, err = loginSecret(password, passwordRef, "--password", fmt.Sprintf("Password for %s: ", user))
@@ -636,12 +650,13 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 
 			warnedHeadersMismatch := false
 			var ticketVerification ticketVerificationResult
-			var ticketVerificationInitialCommittedRoute, ticketVerificationEffectiveRoute loginHeaderRoute
+			var ticketVerificationInitialCommittedRoute, ticketVerificationInitialSavedRoute, ticketVerificationEffectiveRoute loginHeaderRoute
 			var ticketCache *pveauth.KeyringTicketCache
 			var previousRouteTicket *pveauth.CachedTicket
 			ticketCached := false
 			if auth.Type == "ticket" {
 				existing := f.Profiles[profile]
+				ticketVerificationInitialSavedRoute = savedLoginHeaderRoute(existing)
 				profileHeaders := existing.Headers
 				if len(profileHeaders) > 0 && !config.HeadersMatch(existing, provider, server) {
 					config.WarnProfileHeadersSkipped(stderrWriter(), profile, profileHeadersEndpoint(existing), server)
@@ -684,7 +699,7 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 			// verification so safe concurrent header edits are preserved; reject a
 			// changed route unless that exact route was verified before staging and
 			// saving the credential.
-			err = commitLoginProfile(path, profile, cred, auth, func(f *config.File, savedAuth config.AuthConfig) error {
+			updateProfile := func(f *config.File, savedAuth config.AuthConfig) error {
 				if f.Profiles == nil {
 					f.Profiles = map[string]config.Profile{}
 				}
@@ -692,6 +707,19 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 					f.Contexts = map[string]config.Context{}
 				}
 				existing := f.Profiles[profile]
+				if auth.Type == "ticket" {
+					if len(existing.Headers) > 0 && config.HeadersMatch(existing, provider, server) {
+						if _, err := config.NormalizeHeaders(existing.Headers, fmt.Sprintf("profile %q headers", profile)); err != nil {
+							return err
+						}
+					}
+					reloadedSavedRoute := savedLoginHeaderRoute(existing)
+					if !sameLoginHeaderRoute(reloadedSavedRoute, ticketVerificationInitialSavedRoute) {
+						if !ticketVerification.Verified || !sameLoginHeaderRoute(reloadedSavedRoute, ticketVerificationEffectiveRoute) {
+							return fmt.Errorf("saved header route changed during login and differs from the route verified; re-run `pc auth login` to verify the current route before committing credentials")
+						}
+					}
+				}
 				preservedHeaders := existing.Headers
 				preservedHeadersServer := ""
 				if len(preservedHeaders) > 0 && !config.HeadersMatch(existing, provider, server) {
@@ -743,7 +771,12 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 				f.Contexts[profile] = config.Context{Profile: profile}
 				f.CurrentContext = profile
 				return nil
-			})
+			}
+			if noKeyring {
+				err = commitLoginProfileWithoutKeyring(path, profile, auth, updateProfile)
+			} else {
+				err = commitLoginProfile(path, profile, cred, auth, updateProfile)
+			}
 			if err != nil {
 				if ticketVerification.Verified && ticketVerification.TFA {
 					if ticketCached {
@@ -778,6 +811,7 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 	cmd.Flags().StringVar(&tokenID, "token-id", "", "API token id (user@realm!name) — token auth")
 	cmd.Flags().StringVar(&secret, "token-secret", "", "API token secret (prompted if omitted; `-` reads stdin; prefer --token-secret-ref)")
 	cmd.Flags().StringVar(&secretRef, "token-secret-ref", "", "resolve the API token secret from env:NAME or keyring://service/key")
+	cmd.Flags().BoolVar(&noKeyring, "no-keyring", false, "save token auth with its env:NAME reference and make no keyring calls")
 	cmd.Flags().StringVar(&user, "user", "", "user (user@realm) — ticket auth")
 	cmd.Flags().StringVar(&password, "password", "", "ticket-auth password (prompted if omitted; `-` reads stdin; prefer --password-ref)")
 	cmd.Flags().StringVar(&passwordRef, "password-ref", "", "resolve the ticket-auth password from env:NAME or keyring://service/key")
@@ -813,6 +847,14 @@ func newLoginHeaderRoute(provider, server string, headers config.Headers) loginH
 		endpoint:           normalizedHeaderEndpoint(provider, server),
 		headersFingerprint: config.HeadersFingerprint(headers),
 	}
+}
+
+func savedLoginHeaderRoute(profile config.Profile) loginHeaderRoute {
+	headers := profile.Headers
+	if len(headers) > 0 && !config.HeadersMatch(profile, profile.Provider, profile.Server) {
+		headers = nil
+	}
+	return newLoginHeaderRoute(profile.Provider, profile.Server, headers)
 }
 
 func sameLoginHeaderRoute(a, b loginHeaderRoute) bool {

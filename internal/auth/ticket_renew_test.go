@@ -80,6 +80,18 @@ func (s *renewServer) start(t *testing.T) *httptest.Server {
 	return srv
 }
 
+func (s *renewServer) setRenewStatus(status int) {
+	s.mu.Lock()
+	s.renewStatus = status
+	s.mu.Unlock()
+}
+
+func (s *renewServer) passwordSnapshot() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.passwords...)
+}
+
 func cookieValue(t *testing.T, tp *TicketProvider) string {
 	t.Helper()
 	req, err := applyGet(t, tp)
@@ -105,26 +117,34 @@ func TestTicketRenewal5xxKeepsTicket(t *testing.T) {
 		t.Fatalf("first ticket = %q", got)
 	}
 
-	s.renewStatus = http.StatusServiceUnavailable
+	s.setRenewStatus(http.StatusServiceUnavailable)
 	clk.advance(61 * time.Minute)
 	if got := cookieValue(t, tp); got != "PVE:t1" {
 		t.Errorf("after a 503 renewal the old ticket must be kept, got %q", got)
 	}
-	if last := s.passwords[len(s.passwords)-1]; last != "PVE:t1" {
+	passwords := s.passwordSnapshot()
+	if len(passwords) != 2 {
+		t.Fatalf("password attempts after the transient renewal = %q, want initial login and one renewal", passwords)
+	}
+	if last := passwords[len(passwords)-1]; last != "PVE:t1" {
 		t.Errorf("want a renewal attempt with the ticket, last password %q", last)
 	}
-	for _, pw := range s.passwords[1:] {
+	for _, pw := range passwords[1:] {
 		if pw == tfaPassword {
 			t.Fatal("a transient renewal failure must not fall back to a password login")
 		}
 	}
 
-	s.renewStatus = http.StatusUnauthorized
+	s.setRenewStatus(http.StatusUnauthorized)
 	clk.advance(time.Minute)
 	if got := cookieValue(t, tp); got != "PVE:t2" {
 		t.Errorf("a rejected renewal must fall back to a password login, got %q", got)
 	}
-	if last := s.passwords[len(s.passwords)-1]; last != tfaPassword {
+	passwords = s.passwordSnapshot()
+	if len(passwords) != 4 {
+		t.Fatalf("password attempts after rejected renewal = %q, want initial, renewal, rejected renewal, fallback", passwords)
+	}
+	if last := passwords[len(passwords)-1]; last != tfaPassword {
 		t.Errorf("last password = %q, want the account password", last)
 	}
 }
@@ -139,8 +159,8 @@ func TestTicketCachedRenewal5xxAdoptsCachedTicket(t *testing.T) {
 	if got := cookieValue(t, tp); got != "PVE:cached" {
 		t.Errorf("want the cached ticket adopted after a 502 renewal, got %q", got)
 	}
-	if len(s.passwords) != 1 || s.passwords[0] != "PVE:cached" {
-		t.Errorf("want exactly one renewal attempt, got %q", s.passwords)
+	if passwords := s.passwordSnapshot(); len(passwords) != 1 || passwords[0] != "PVE:cached" {
+		t.Errorf("want exactly one renewal attempt, got %q", passwords)
 	}
 }
 
@@ -156,11 +176,39 @@ func TestTicketCachedRenewalPermissionFallsBackWithoutRejectionMarker(t *testing
 	if got := cookieValue(t, tp); got != "PVE:t1" {
 		t.Fatalf("permission failure should retain the current-request password fallback, got %q", got)
 	}
-	if len(s.passwords) != 2 || s.passwords[0] != "PVE:cached" || s.passwords[1] != tfaPassword {
-		t.Errorf("renewal/fallback requests = %q, want cached ticket then password", s.passwords)
+	if passwords := s.passwordSnapshot(); len(passwords) != 2 || passwords[0] != "PVE:cached" || passwords[1] != tfaPassword {
+		t.Errorf("renewal/fallback requests = %q, want cached ticket then password", passwords)
 	}
 	if cache.rejected["PVE:cached"] {
 		t.Error("unqualified 403 persisted a rejected-ticket marker")
+	}
+}
+
+func TestTicketCachedRenewal401FallsBackWithoutPersistingRejection(t *testing.T) {
+	s := &renewServer{renewStatus: http.StatusUnauthorized}
+	srv := s.start(t)
+	cache := &memCache{ok: true, c: CachedTicket{
+		User: tfaUser, Ticket: "PVE:cached", Issued: time.Now().Add(-70 * time.Minute),
+	}}
+	first, _ := NewTicket(srv.URL, tfaUser, tfaPassword, srv.Client())
+	first.Cache = cache
+	if got := cookieValue(t, first); got != "PVE:t1" {
+		t.Fatalf("401 renewal fallback ticket = %q, want password-login ticket", got)
+	}
+	if cache.rejected["PVE:cached"] {
+		t.Fatal("generic renewal 401 persisted a rejected-ticket marker")
+	}
+	if _, ok := cache.Load(); !ok {
+		t.Fatal("generic renewal 401 made the cached ticket unloadable")
+	}
+
+	second, _ := NewTicket(srv.URL, tfaUser, tfaPassword, srv.Client())
+	second.Cache = cache
+	if got := cookieValue(t, second); got != "PVE:t2" {
+		t.Fatalf("later provider fallback ticket = %q, want PVE:t2", got)
+	}
+	if passwords := s.passwordSnapshot(); len(passwords) != 4 || passwords[0] != "PVE:cached" || passwords[1] != tfaPassword || passwords[2] != "PVE:cached" || passwords[3] != tfaPassword {
+		t.Errorf("generic 401 requests = %q; want ticket/password fallback on both providers", passwords)
 	}
 }
 
@@ -207,8 +255,8 @@ func TestTicketInvalidateRetiresPersistedTicketAcrossProviders(t *testing.T) {
 	if got := cookieValue(t, second); got != "PVE:t1" {
 		t.Fatalf("a later provider did not fall back from the rejected ticket: %q", got)
 	}
-	if len(s.passwords) != 1 || s.passwords[0] != tfaPassword {
-		t.Errorf("later provider retried the persisted ticket instead of password login: %q", s.passwords)
+	if passwords := s.passwordSnapshot(); len(passwords) != 1 || passwords[0] != tfaPassword {
+		t.Errorf("later provider retried the persisted ticket instead of password login: %q", passwords)
 	}
 	if _, ok := cache.Load(); ok {
 		t.Fatal("rejected persisted ticket remained loadable by a later provider")

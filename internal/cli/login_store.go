@@ -90,6 +90,15 @@ func commitLoginProfile(path, profile, credential string, auth config.AuthConfig
 	return commitLoginProfileWithSave(path, profile, credential, auth, update, saveLoginProfileConfig)
 }
 
+// commitLoginProfileWithoutKeyring saves a token profile whose secret is
+// already represented by a caller-supplied environment reference. It avoids
+// every keyring operation, including candidate inspection and cleanup.
+func commitLoginProfileWithoutKeyring(path, profile string, auth config.AuthConfig, update loginProfileUpdate) error {
+	return withLoginCredentialConfigLock(path, func() error {
+		return commitLoginProfileLockedMode(path, profile, "", auth, update, saveLoginProfileConfig, false)
+	})
+}
+
 // preflightLoginCredentialCandidate confirms under the config/keyring lock that
 // a fresh generated credential account can be inspected before a one-time
 // recovery code is sent. The commit path repeats this check under lock immediately
@@ -129,6 +138,16 @@ func commitLoginProfileLocked(
 	update loginProfileUpdate,
 	saveConfig func(string, *config.File) error,
 ) error {
+	return commitLoginProfileLockedMode(path, profile, credential, auth, update, saveConfig, true)
+}
+
+func commitLoginProfileLockedMode(
+	path, profile, credential string,
+	auth config.AuthConfig,
+	update loginProfileUpdate,
+	saveConfig func(string, *config.File) error,
+	useKeyring bool,
+) error {
 	f, err := config.Load(path)
 	if err != nil {
 		return err
@@ -141,25 +160,31 @@ func commitLoginProfileLocked(
 	}
 	previousSecretRef := f.Profiles[profile].Auth.SecretRef
 
-	// The numeric generation is a best-effort per-profile high-water mark. The
-	// random suffix makes each staged keyring operation unique even when separate
-	// processes cannot share the same filesystem lock inode.
-	stagedAccount, accountErr := nextUnusedLoginKeyringAccount(f, profile, readLoginKeyringGeneration(profile))
-	if accountErr != nil {
-		// A failed lookup is not evidence that the candidate is unused. Do not
-		// silently downgrade to plaintext config storage in this case.
-		return fmt.Errorf("inspect keyring before storing login credential: %w", accountErr)
-	}
+	stagedAccount := ""
 	credentialStoredInKeyring := false
-	if err := storeLoginCredential(keyringCredentialService, stagedAccount, credential); err != nil {
-		// Don't include the keyring's error text here: it is produced by an
-		// operation that received the credential and should not be trusted to
-		// redact it.
-		fmt.Fprintln(stderrWriter(), "[pc] keyring write failed; storing credential in config file")
-		auth.Secret = credential
-	} else {
-		credentialStoredInKeyring = true
-		auth.SecretRef = fmt.Sprintf("keyring://%s/%s", keyringCredentialService, stagedAccount)
+	if useKeyring {
+		// The numeric generation is a best-effort per-profile high-water mark.
+		// The random suffix makes each staged keyring operation unique even when
+		// separate processes cannot share the same filesystem lock inode.
+		var accountErr error
+		stagedAccount, accountErr = nextUnusedLoginKeyringAccount(f, profile, readLoginKeyringGeneration(profile))
+		if accountErr != nil {
+			// A failed lookup is not evidence that the candidate is unused. Do not
+			// silently downgrade to plaintext config storage in this case.
+			return fmt.Errorf("inspect keyring before storing login credential: %w", accountErr)
+		}
+		if err := storeLoginCredential(keyringCredentialService, stagedAccount, credential); err != nil {
+			// Don't include the keyring's error text here: it is produced by an
+			// operation that received the credential and should not be trusted to
+			// redact it.
+			fmt.Fprintln(stderrWriter(), "[pc] keyring write failed; storing credential in config file")
+			auth.Secret = credential
+		} else {
+			credentialStoredInKeyring = true
+			auth.SecretRef = fmt.Sprintf("keyring://%s/%s", keyringCredentialService, stagedAccount)
+		}
+	} else if auth.Type != "token" || auth.SecretRef == "" || auth.Secret != "" || !strings.HasPrefix(auth.SecretRef, "env:") || strings.TrimPrefix(auth.SecretRef, "env:") == "" {
+		return fmt.Errorf("keyring-free login requires token auth with an env:NAME secret reference")
 	}
 
 	if err := update(f, auth); err != nil {
@@ -179,38 +204,27 @@ func commitLoginProfileLocked(
 			fmt.Fprintf(stderrWriter(), "[pc] warning: could not record the keyring credential generation for profile %q: %v\n", profile, err)
 		}
 	}
-	retireReplacedLoginCredential(f, previousSecretRef)
+	warnRetainedReplacedLoginCredential(previousSecretRef, f.Profiles[profile].Auth.SecretRef)
 	return nil
 }
 
-func retireReplacedLoginCredential(f *config.File, previousRef string) {
-	service, account, ok := parseKeyringRef(previousRef)
-	if !ok || loginCredentialRefInUse(f, service, account) {
+// Replaced keyring entries are deliberately retained. A keyring URI does not
+// establish that pc owns the entry or that this YAML is its only consumer.
+func warnRetainedReplacedLoginCredential(previousRef, nextRef string) {
+	previousService, previousAccount, previousOK := parseKeyringRef(previousRef)
+	nextService, nextAccount, nextOK := parseKeyringRef(nextRef)
+	if !previousOK || (nextOK && sameLoginKeyringRefIdentity(previousService, previousAccount, nextService, nextAccount, runtime.GOOS == "windows")) {
 		return
 	}
-	if err := deleteLoginCredential(service, account); err != nil && !errors.Is(err, keyring.ErrNotFound) {
-		fmt.Fprintf(stderrWriter(), "[pc] warning: could not remove the previous keyring credential: %v\n", err)
-	}
-}
-
-func loginCredentialRefInUse(f *config.File, service, account string) bool {
-	if f == nil {
-		return false
-	}
-	for _, profile := range f.Profiles {
-		refService, refAccount, ok := parseKeyringRef(profile.Auth.SecretRef)
-		if ok && sameLoginKeyringRefIdentity(refService, refAccount, service, account, runtime.GOOS == "windows") {
-			return true
-		}
-	}
-	return false
+	fmt.Fprintln(stderrWriter(), "[pc] previous keyring credential retained; pc cannot determine whether other config files, applications, or backups still reference it")
 }
 
 func sameLoginKeyringRefIdentity(serviceA, accountA, serviceB, accountB string, caseInsensitive bool) bool {
+	targetA, targetB := serviceA+"/"+accountA, serviceB+"/"+accountB
 	if caseInsensitive {
-		return strings.EqualFold(serviceA, serviceB) && strings.EqualFold(accountA, accountB)
+		return strings.EqualFold(targetA, targetB)
 	}
-	return serviceA == serviceB && accountA == accountB
+	return targetA == targetB
 }
 
 func cleanupStagedLoginCredential(account string, stored bool) {

@@ -79,16 +79,19 @@ func TestConfigFileLockProtectsSharedYAMLAcrossDisjointSystemLocks(t *testing.T)
 	childWaited := false
 	childStarted := false
 	childDone := make(chan error, 1)
+	joinChild := func() error {
+		if !childStarted || childWaited {
+			return nil
+		}
+		cancel()
+		err := <-childDone
+		childWaited = true
+		return err
+	}
 	defer func() {
 		release()
 		if childStarted && !childWaited {
-			cancel()
-			select {
-			case <-childDone:
-				childWaited = true
-			case <-time.After(5 * time.Second):
-				t.Errorf("config-lock worker did not exit during cleanup")
-			}
+			_ = joinChild()
 		}
 		if !parentJoined {
 			<-parentDone
@@ -140,7 +143,8 @@ func TestConfigFileLockProtectsSharedYAMLAcrossDisjointSystemLocks(t *testing.T)
 	select {
 	case err := <-ready:
 		if err != nil {
-			t.Fatalf("wait for child config-lock attempt: %v (stderr %q)", err, childStderr.String())
+			exitErr := joinChild()
+			t.Fatalf("wait for child config-lock attempt: %v (exit %v, stderr %q)", err, exitErr, childStderr.String())
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("child did not attempt the shared config-file lock")
@@ -148,7 +152,8 @@ func TestConfigFileLockProtectsSharedYAMLAcrossDisjointSystemLocks(t *testing.T)
 	select {
 	case err := <-blocked:
 		if err != nil {
-			t.Fatalf("wait for child config-lock contention: %v (stderr %q)", err, childStderr.String())
+			exitErr := joinChild()
+			t.Fatalf("wait for child config-lock contention: %v (exit %v, stderr %q)", err, exitErr, childStderr.String())
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("child did not report that the parent-held config lock blocked acquisition")
@@ -169,7 +174,8 @@ func TestConfigFileLockProtectsSharedYAMLAcrossDisjointSystemLocks(t *testing.T)
 			t.Fatalf("config-lock worker: %v (stderr %q)", err, childStderr.String())
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatalf("config-lock worker did not finish after parent released the lock (stderr %q)", childStderr.String())
+		exitErr := joinChild()
+		t.Fatalf("config-lock worker did not finish after parent released the lock (exit %v, stderr %q)", exitErr, childStderr.String())
 	}
 	parentErr := <-parentDone
 	parentJoined = true

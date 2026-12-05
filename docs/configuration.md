@@ -191,18 +191,25 @@ keyring lookup error aborts rather than falling back to plaintext. Failed config
 saves remove only that login's unique staged account. If a process is interrupted
 after writing the credential but before saving the config, the unique account
 may remain orphaned; there is no automatic keyring-wide orphan sweep, and later
-logins never reuse or delete that operation's account. The numeric generation
-may be reused with a different nonce when no committed high-water mark exists.
+logins never reuse that operation's account. The numeric generation may be
+reused with a different nonce when no committed high-water mark exists.
+Replacing a profile's `secret_ref` does not delete the old keyring entry: the
+URI alone cannot prove that `pc` owns it or that another config, application, or
+backup does not use it. Only a newly staged account is removed on rollback;
+previously configured references are conservatively retained.
 Login commits and config read-modify-write commands use per-user OS advisory
 locks in private directories named
 `pve-cli-auth-lock-<user-id-hash>/auth-login.lock`. `pc` checks fixed, ordered,
 OS-owned shared temp roots: `/tmp` then `/var/tmp` on Linux and most Unix
 systems; `/private/tmp` then `/private/var/tmp` on macOS; and the system Windows
 `Temp` directory followed by `ProgramData\Temp` when that directory is present
-and OS-owned. These system-wide candidates never use `TMPDIR`/`TMP`/`TEMP`, the
+and OS-owned. The system-wide candidates never use `TMPDIR`/`TMP`/`TEMP`, the
 session-dependent `/run/user/<uid>` directory, the account home, XDG config home,
-or the config path. The Linux roots therefore stay the same whether a user
-session's runtime directory exists or not. Each process locks every candidate
+or the config path. On Windows, `pc` also includes the validated per-user
+`LocalAppData` directory as a lock candidate; it may be under the user profile,
+but is accepted only after ownership, ACL, and local-volume checks. The Linux
+roots therefore stay the same whether a user session's runtime directory exists
+or not. Each process locks every candidate
 where it can safely establish its private, owner-verified lock directory, in
 deterministic path order. This keeps processes mutually excluded when one
 candidate is blocked and a later candidate is used, or when an earlier candidate
@@ -243,6 +250,22 @@ and can still overwrite newer config, including restoring removed headers.
 
 Non-interactive and CSRF-free. Create one in **Datacenter → Permissions → API
 Tokens**. Provide `token_id` (`user@realm!tokenname`) + secret.
+
+If the OS keyring is unavailable, token login remains fail-closed by default
+when it cannot inspect a generated account. To explicitly save a profile
+without any keyring operations, use `--no-keyring` with
+`--token-secret-ref env:NAME`:
+
+```bash
+PVE_TOKEN='…' pc auth login https://pve1.example:8006 \
+  --token-id 'svc@pve!cli' --token-secret-ref env:PVE_TOKEN --no-keyring
+```
+
+This token-only mode stores exactly the `env:NAME` reference in the profile and
+requires that environment variable at runtime. It accepts only `env:NAME` (not
+`keyring://service/key`, plaintext, stdin, or ticket-auth passwords), and skips
+all keyring reads, writes, and deletes. Without `--no-keyring`, the normal
+generated keyring flow and fail-closed candidate check are unchanged.
 
 ### Ticket (user + password)
 

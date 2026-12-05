@@ -115,34 +115,34 @@ func (k *KeyringTicketCache) Load() (CachedTicket, bool) {
 }
 
 func (k *KeyringTicketCache) load(get func(string, string) (string, error)) (CachedTicket, bool) {
-	c, ok := k.read(get)
+	candidate, ok := k.read(get)
 	if !ok {
-		return c, false
+		return candidate, false
 	}
-	if c.Ticket == "" {
-		return c, true
-	}
-	_, err := get(ticketRejectionService, k.rejectionAccount(c.Ticket))
-	if errors.Is(err, keyring.ErrNotFound) {
-		return c, true
-	}
-	if err != nil {
-		return CachedTicket{}, false
-	}
-
-	// A confirmed rejection marker may race a replacement written into the
-	// shared slot. Re-read once, then validate that ticket's own marker before
-	// returning it. Normal cache loads need only one slot read.
-	replacement, ok := k.read(get)
-	if !ok {
-		return CachedTicket{}, false
-	}
-	if replacement.Ticket == "" {
-		return replacement, true
-	}
-	_, err = get(ticketRejectionService, k.rejectionAccount(replacement.Ticket))
-	if errors.Is(err, keyring.ErrNotFound) {
-		return replacement, true
+	// A Save can replace the slot and clear the prior ticket's marker between
+	// these reads. Recheck the slot after every marker lookup; if it changed,
+	// validate the replacement too. Bound retries so concurrent writers cannot
+	// keep Load spinning indefinitely.
+	for attempt := 0; attempt < 2; attempt++ {
+		if candidate.Ticket == "" {
+			return candidate, true
+		}
+		_, markerErr := get(ticketRejectionService, k.rejectionAccount(candidate.Ticket))
+		if markerErr != nil && !errors.Is(markerErr, keyring.ErrNotFound) {
+			return CachedTicket{}, false
+		}
+		current, ok := k.read(get)
+		if !ok {
+			return CachedTicket{}, false
+		}
+		if current.Ticket != candidate.Ticket {
+			candidate = current
+			continue
+		}
+		if markerErr == nil {
+			return CachedTicket{}, false
+		}
+		return current, true
 	}
 	return CachedTicket{}, false
 }
@@ -158,19 +158,28 @@ func (k *KeyringTicketCache) read(get func(string, string) (string, error)) (Cac
 
 // Save writes the ticket; errors are ignored (best-effort cache).
 func (k *KeyringTicketCache) Save(c CachedTicket) {
+	k.save(c, keyring.Get, keyring.Set, keyring.Delete)
+}
+
+func (k *KeyringTicketCache) save(
+	c CachedTicket,
+	get func(string, string) (string, error),
+	set func(string, string, string) error,
+	delete func(string, string) error,
+) {
 	b, err := json.Marshal(c)
 	if err != nil {
 		return
 	}
-	previous, hadPrevious := k.read(keyring.Get)
-	if err := keyring.Set(k.Service, k.Key, string(b)); err != nil {
+	previous, hadPrevious := k.read(get)
+	if err := set(k.Service, k.Key, string(b)); err != nil {
 		return
 	}
 	if hadPrevious && previous.Ticket != "" && previous.Ticket != c.Ticket {
-		k.clearRejection(previous.Ticket)
-	}
-	if c.Ticket != "" {
-		k.clearRejection(c.Ticket)
+		// The old ticket's marker no longer protects this slot. Do not clear a
+		// marker for c.Ticket: Reject may have recorded it after this Save
+		// published the new slot.
+		_ = delete(ticketRejectionService, k.rejectionAccount(previous.Ticket))
 	}
 }
 
@@ -236,12 +245,6 @@ func (k *KeyringTicketCache) reject(
 	}
 	if current.Ticket != ticket {
 		_ = delete(ticketRejectionService, account)
-	}
-}
-
-func (k *KeyringTicketCache) clearRejection(ticket string) {
-	if ticket != "" {
-		_ = keyring.Delete(ticketRejectionService, k.rejectionAccount(ticket))
 	}
 }
 

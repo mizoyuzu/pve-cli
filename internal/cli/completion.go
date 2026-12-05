@@ -37,9 +37,11 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/gofrs/flock"
 	"github.com/spf13/cobra"
 
 	"github.com/ciroiriarte/pve-cli/internal/config"
@@ -52,6 +54,13 @@ const (
 	defaultCompletionTimeout = 1500 * time.Millisecond
 	completionCacheTTL       = 45 * time.Second
 	maxCompCacheBytes        = 8 << 20
+	maxCompletionPruneFiles  = 64
+	completionPruneInterval  = time.Minute
+	completionCacheLockWait  = 300 * time.Millisecond
+	completionCacheLockRetry = 5 * time.Millisecond
+	completionPruneStampMax  = 256
+	completionCacheLockName  = ".completion-cache.lock"
+	completionPruneStampName = ".completion-cache.pruned"
 
 	compGuests   = "guests"
 	compNodes    = "nodes"
@@ -102,6 +111,22 @@ func completionTimeout() time.Duration {
 // a test swapping it.
 var cacheRootOverride atomic.Value
 
+// completionCacheMu avoids redundant same-process lock attempts. The persistent
+// advisory lock below coordinates cache publication and pruning across pc
+// processes, which are separate for each shell-completion invocation.
+var completionCacheMu sync.Mutex
+
+// tryCompletionCacheLock is replaceable in tests that need to observe a
+// separate process reaching the advisory-lock contention path.
+var tryCompletionCacheLock = func(lock *flock.Flock) (bool, error) {
+	return lock.TryLock()
+}
+
+type completionPruneStamp struct {
+	UnixNano int64  `json:"unix_nano"`
+	Cursor   string `json:"cursor,omitempty"`
+}
+
 func completionCacheRoot() (string, error) {
 	if s, _ := cacheRootOverride.Load().(string); s != "" {
 		return s, nil
@@ -131,28 +156,39 @@ func completionCachePath(s *config.Settings) string {
 // non-regular file, or one not owned by us with mode 0600. Reading never
 // changes permissions.
 func readCompCache(path string) map[string]compCacheEntry {
-	m := map[string]compCacheEntry{}
+	m, _, ok := readTrustedCompCache(path)
+	if !ok {
+		return map[string]compCacheEntry{}
+	}
+	return m
+}
+
+func readTrustedCompCache(path string) (map[string]compCacheEntry, os.FileInfo, bool) {
 	if path == "" || !cacheDirSafe(filepath.Dir(path)) {
-		return m
+		return nil, nil, false
 	}
 	li, err := os.Lstat(path)
 	if err != nil || !cacheFileTrusted(li) {
-		return m
+		return nil, nil, false
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return m
+		return nil, nil, false
 	}
 	defer f.Close()
-	if fi, err := f.Stat(); err != nil || !os.SameFile(li, fi) { // swapped since Lstat
-		return m
+	fi, err := f.Stat()
+	if err != nil || !os.SameFile(li, fi) { // swapped since Lstat
+		return nil, nil, false
 	}
 	b, err := io.ReadAll(io.LimitReader(f, maxCompCacheBytes))
 	if err != nil {
-		return m
+		return nil, nil, false
 	}
-	_ = json.Unmarshal(b, &m)
-	return m
+	var m map[string]compCacheEntry
+	if json.Unmarshal(b, &m) != nil {
+		return nil, nil, false
+	}
+	return m, fi, true
 }
 
 // writeCompCache stores one data set atomically (0600 temp file + rename) in a
@@ -162,10 +198,17 @@ func writeCompCache(path, set string, items []compEntry) {
 	if path == "" {
 		return
 	}
+	completionCacheMu.Lock()
+	defer completionCacheMu.Unlock()
 	dir := filepath.Dir(path)
 	if os.MkdirAll(filepath.Dir(dir), 0o700) != nil || !prepareCacheDir(dir) {
 		return
 	}
+	lock, ok := lockCompletionCache(dir)
+	if !ok {
+		return
+	}
+	defer lock.Unlock()
 	m := readCompCache(path)
 	m[set] = compCacheEntry{At: time.Now(), Items: items}
 	b, err := json.Marshal(m)
@@ -236,14 +279,14 @@ func loadCompletion(ctx context.Context, ov config.Overrides, set string) (compR
 	}
 	res := compResult{defaultRemote: id.Remote}
 	path := completionCachePath(id)
-	if path != "" {
-		pruneExpiredCompletionCacheFiles(filepath.Dir(path), time.Now())
-	}
 	if e, ok := readCompCache(path)[set]; ok {
 		if age := time.Since(e.At); age >= 0 && age < completionCacheTTL {
 			res.items = e.Items
 			return res, nil
 		}
+	}
+	if path != "" {
+		maybePruneExpiredCompletionCacheFiles(filepath.Dir(path), time.Now())
 	}
 
 	ov.Warn = io.Discard
@@ -278,50 +321,285 @@ func pruneExpiredCompletionCacheFiles(dir string, now time.Time) {
 	if dir == "" || !filepath.IsAbs(dir) || !cacheDirSafe(dir) {
 		return
 	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
+	completionCacheMu.Lock()
+	defer completionCacheMu.Unlock()
+	lock, ok := lockCompletionCache(dir)
+	if !ok {
 		return
 	}
-	for _, entry := range entries {
-		name := entry.Name()
-		if entry.IsDir() || !strings.HasPrefix(name, "completion-") || !strings.HasSuffix(name, ".json") {
-			continue
-		}
-		path := filepath.Join(dir, name)
-		li, err := os.Lstat(path)
-		if err != nil || !cacheFileTrusted(li) {
-			continue
-		}
-		f, err := os.Open(path)
+	defer lock.Unlock()
+	_, _ = pruneExpiredCompletionCacheFilesLocked(dir, now, "")
+}
+
+func maybePruneExpiredCompletionCacheFiles(dir string, now time.Time) {
+	if dir == "" || !filepath.IsAbs(dir) || !cacheDirSafe(dir) {
+		return
+	}
+	completionCacheMu.Lock()
+	defer completionCacheMu.Unlock()
+	lock, ok := lockCompletionCache(dir)
+	if !ok {
+		return
+	}
+	defer lock.Unlock()
+	lastPruned, cursor, ok := readCompletionPruneStamp(dir)
+	if !ok || (!lastPruned.IsZero() && now.Sub(lastPruned) < completionPruneInterval) {
+		return
+	}
+	nextCursor, completed := pruneExpiredCompletionCacheFilesLocked(dir, now, cursor)
+	if completed {
+		_ = writeCompletionPruneStamp(dir, now, nextCursor)
+	}
+}
+
+// lockCompletionCache takes the one stable lock shared by all cache files in a
+// directory. The bounded wait keeps completion responsive; on contention or an
+// untrusted coordination file, caching/pruning is skipped rather than racing.
+func lockCompletionCache(dir string) (*flock.Flock, bool) {
+	if dir == "" || !filepath.IsAbs(dir) || !cacheDirSafe(dir) {
+		return nil, false
+	}
+	path := filepath.Join(dir, completionCacheLockName)
+	if !prepareCompletionCoordinationFile(path) {
+		return nil, false
+	}
+	lockInfo, err := os.Lstat(path)
+	if err != nil || !cacheFileTrusted(lockInfo) {
+		return nil, false
+	}
+	lock := flock.New(path, flock.SetFlag(loginCredentialLockFileFlags()))
+	ctx, cancel := context.WithTimeout(context.Background(), completionCacheLockWait)
+	defer cancel()
+	for {
+		locked, err := tryCompletionCacheLock(lock)
 		if err != nil {
-			continue
+			_ = lock.Unlock()
+			return nil, false
 		}
-		fi, statErr := f.Stat()
-		b, readErr := io.ReadAll(io.LimitReader(f, maxCompCacheBytes))
-		closeErr := f.Close()
-		if statErr != nil || !os.SameFile(li, fi) || readErr != nil || closeErr != nil {
-			continue
+		if locked {
+			break
 		}
-		var cached map[string]compCacheEntry
-		if json.Unmarshal(b, &cached) != nil {
-			continue
+		timer := time.NewTimer(completionCacheLockRetry)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			_ = lock.Unlock()
+			return nil, false
+		case <-timer.C:
 		}
-		allExpired := true
-		for _, data := range cached {
-			age := now.Sub(data.At)
-			if age >= 0 && age < completionCacheTTL {
-				allExpired = false
-				break
+	}
+	// Fail closed if the directory or lock path was replaced while opening it.
+	if !cacheDirSafe(dir) {
+		_ = lock.Unlock()
+		return nil, false
+	}
+	info, err := os.Lstat(path)
+	if err != nil || !cacheFileTrusted(info) || !os.SameFile(lockInfo, info) {
+		_ = lock.Unlock()
+		return nil, false
+	}
+	return lock, true
+}
+
+// prepareCompletionCoordinationFile creates or opens a fixed, trusted file in
+// the private cache directory. These two coordination files are constant per
+// directory; lock files are not created per backend/cache key.
+func prepareCompletionCoordinationFile(path string) bool {
+	for {
+		linkInfo, err := os.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			f, createErr := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR|loginCredentialLockFileNoFollowFlag(), 0o600)
+			if errors.Is(createErr, os.ErrExist) {
+				continue
 			}
+			if createErr != nil {
+				return false
+			}
+			if f.Chmod(0o600) != nil {
+				_ = f.Close()
+				return false
+			}
+			openedInfo, statErr := f.Stat()
+			closeErr := f.Close()
+			latest, linkErr := os.Lstat(path)
+			return statErr == nil && closeErr == nil && linkErr == nil && cacheFileTrusted(openedInfo) && os.SameFile(openedInfo, latest) && cacheFileTrusted(latest)
 		}
-		if !allExpired || !cacheDirSafe(dir) {
+		if err != nil || !cacheFileTrusted(linkInfo) {
+			return false
+		}
+		f, err := os.OpenFile(path, os.O_RDWR|loginCredentialLockFileNoFollowFlag(), 0)
+		if err != nil {
+			return false
+		}
+		openedInfo, statErr := f.Stat()
+		closeErr := f.Close()
+		if statErr != nil || closeErr != nil || !cacheFileTrusted(openedInfo) || !os.SameFile(linkInfo, openedInfo) {
+			return false
+		}
+		return true
+	}
+}
+
+// readCompletionPruneStamp reports (zero, "", true) when no throttle has yet
+// been recorded. The cursor makes bounded sweeps progress past fresh files; an
+// untrusted or malformed stamp fails closed instead of resetting the throttle.
+func readCompletionPruneStamp(dir string) (time.Time, string, bool) {
+	path := filepath.Join(dir, completionPruneStampName)
+	f, err := openCompletionCoordinationFile(path, false)
+	if errors.Is(err, os.ErrNotExist) {
+		return time.Time{}, "", true
+	}
+	if err != nil {
+		return time.Time{}, "", false
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, completionPruneStampMax))
+	if err != nil {
+		return time.Time{}, "", false
+	}
+	var stamp completionPruneStamp
+	if err := json.Unmarshal(b, &stamp); err != nil || stamp.UnixNano == 0 {
+		return time.Time{}, "", false
+	}
+	return time.Unix(0, stamp.UnixNano), stamp.Cursor, true
+}
+
+func writeCompletionPruneStamp(dir string, now time.Time, cursor string) bool {
+	b, err := json.Marshal(completionPruneStamp{UnixNano: now.UnixNano(), Cursor: cursor})
+	if err != nil || len(b) > completionPruneStampMax {
+		return false
+	}
+	f, err := openCompletionCoordinationFile(filepath.Join(dir, completionPruneStampName), true)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	if err := f.Truncate(0); err != nil {
+		return false
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return false
+	}
+	if _, err := f.Write(b); err != nil {
+		return false
+	}
+	return f.Sync() == nil
+}
+
+func openCompletionCoordinationFile(path string, create bool) (*os.File, error) {
+	for {
+		linkInfo, err := os.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			if !create {
+				return nil, os.ErrNotExist
+			}
+			f, createErr := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR|loginCredentialLockFileNoFollowFlag(), 0o600)
+			if errors.Is(createErr, os.ErrExist) {
+				continue
+			}
+			if createErr != nil {
+				return nil, createErr
+			}
+			if err := f.Chmod(0o600); err != nil {
+				_ = f.Close()
+				return nil, err
+			}
+			openedInfo, statErr := f.Stat()
+			latest, linkErr := os.Lstat(path)
+			if statErr != nil || linkErr != nil || !cacheFileTrusted(openedInfo) || !os.SameFile(openedInfo, latest) || !cacheFileTrusted(latest) {
+				_ = f.Close()
+				return nil, errors.New("completion coordination file changed while being created")
+			}
+			return f, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !cacheFileTrusted(linkInfo) {
+			return nil, errors.New("untrusted completion coordination file")
+		}
+		f, err := os.OpenFile(path, os.O_RDWR|loginCredentialLockFileNoFollowFlag(), 0)
+		if err != nil {
+			return nil, err
+		}
+		openedInfo, statErr := f.Stat()
+		if statErr != nil || !cacheFileTrusted(openedInfo) || !os.SameFile(linkInfo, openedInfo) {
+			_ = f.Close()
+			return nil, errors.New("completion coordination file changed while opening")
+		}
+		return f, nil
+	}
+}
+
+func pruneExpiredCompletionCacheFilesLocked(dir string, now time.Time, cursor string) (string, bool) {
+	if dir == "" || !filepath.IsAbs(dir) || !cacheDirSafe(dir) {
+		return cursor, false
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return cursor, false
+	}
+	var candidates []string
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasPrefix(entry.Name(), "completion-") || !strings.HasSuffix(entry.Name(), ".json") {
 			continue
 		}
-		current, err := os.Lstat(path)
-		if err == nil && os.SameFile(li, current) && cacheFileTrusted(current) {
+		candidates = append(candidates, entry.Name())
+	}
+	if len(candidates) == 0 {
+		return "", true
+	}
+	start := 0
+	if cursor != "" {
+		start = sort.SearchStrings(candidates, cursor)
+		for start < len(candidates) && candidates[start] <= cursor {
+			start++
+		}
+		if start == len(candidates) {
+			start = 0
+		}
+	}
+	// Advance in sorted-name order so a persistent set of fresh entries cannot
+	// starve expired files that sort later in the cache directory.
+	limit := len(candidates)
+	if limit > maxCompletionPruneFiles {
+		limit = maxCompletionPruneFiles
+	}
+	nextCursor := cursor
+	for i := 0; i < limit; i++ {
+		name := candidates[(start+i)%len(candidates)]
+		nextCursor = name
+		path := filepath.Join(dir, name)
+		cached, candidate, ok := readTrustedCompCache(path)
+		if !ok {
+			continue
+		}
+		if !allCompletionCacheEntriesExpired(cached, now) || !cacheDirSafe(dir) {
+			continue
+		}
+		// Re-read while holding the publication lock. A same-process refresh is
+		// serialized by that lock; the inode check also protects an atomic rename
+		// performed by another process between this read and removal.
+		current, currentInfo, ok := readTrustedCompCache(path)
+		if !ok || !os.SameFile(candidate, currentInfo) || !allCompletionCacheEntriesExpired(current, now) || !cacheDirSafe(dir) {
+			continue
+		}
+		latest, err := os.Lstat(path)
+		if err == nil && os.SameFile(currentInfo, latest) && cacheFileTrusted(latest) {
 			_ = os.Remove(path)
 		}
 	}
+	return nextCursor, true
+}
+
+func allCompletionCacheEntriesExpired(cached map[string]compCacheEntry, now time.Time) bool {
+	for _, data := range cached {
+		age := now.Sub(data.At)
+		if age >= 0 && age < completionCacheTTL {
+			return false
+		}
+	}
+	return true
 }
 
 func fetchCompletion(ctx context.Context, p provider.Provider, set string) ([]compEntry, error) {

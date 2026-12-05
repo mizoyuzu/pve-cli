@@ -9,13 +9,16 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/gofrs/flock"
 	"github.com/spf13/cobra"
 
 	"github.com/ciroiriarte/pve-cli/internal/config"
@@ -95,9 +98,20 @@ func TestCompletionCachePrunesOnlyWhenEveryDatasetExpired(t *testing.T) {
 
 func TestCompletionCachePruningIgnoresRelativeDirectories(t *testing.T) {
 	dir := t.TempDir()
-	relativeDir, err := filepath.Rel(".", dir)
+	workingDir, err := os.Getwd()
 	if err != nil {
-		t.Skipf("temporary directory is on a different volume: %v", err)
+		t.Fatal(err)
+	}
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	relativeDir, err := filepath.Rel(workingDir, absDir)
+	if err != nil {
+		if !strings.EqualFold(filepath.VolumeName(workingDir), filepath.VolumeName(absDir)) {
+			t.Skipf("temporary directory is on a different volume: %v", err)
+		}
+		t.Fatalf("filepath.Rel on the same volume: %v", err)
 	}
 	if filepath.IsAbs(relativeDir) {
 		t.Fatalf("relative path = %q, want relative", relativeDir)
@@ -116,6 +130,321 @@ func TestCompletionCachePruningIgnoresRelativeDirectories(t *testing.T) {
 	pruneExpiredCompletionCacheFiles(relativeDir, time.Now())
 	if _, err := os.Stat(path); err != nil {
 		t.Fatalf("relative cache directory was pruned: %v", err)
+	}
+}
+
+func TestCompletionCacheOperationsWaitForOtherProcessLock(t *testing.T) {
+	for _, mode := range []string{"write", "prune"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.Chmod(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now().Truncate(time.Second)
+			target := filepath.Join(dir, "completion-process.json")
+			if mode == "prune" {
+				target = filepath.Join(dir, "completion-expired.json")
+				writeExpiredCompletionFile(t, target, now)
+			}
+			lock := flock.New(filepath.Join(dir, completionCacheLockName), flock.SetFlag(loginCredentialLockFileFlags()))
+			if err := lock.Lock(); err != nil {
+				t.Fatal(err)
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestCompletionCacheProcessHelper$")
+			cmd.Env = completionProcessEnv(mode, dir, now)
+			var stdout, stderr strings.Builder
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			if err := cmd.Start(); err != nil {
+				_ = lock.Unlock()
+				t.Fatal(err)
+			}
+			contendedPath := filepath.Join(dir, "child-contended")
+			donePath := filepath.Join(dir, "child-done")
+			deadline := time.Now().Add(3 * time.Second)
+			for {
+				if _, err := os.Stat(contendedPath); err == nil {
+					break
+				}
+				if _, err := os.Stat(donePath); err == nil {
+					_ = lock.Unlock()
+					_ = cmd.Wait()
+					t.Fatalf("child finished without observing lock contention\nstdout: %s\nstderr: %s", stdout.String(), stderr.String())
+				}
+				if time.Now().After(deadline) {
+					_ = lock.Unlock()
+					_ = cmd.Wait()
+					t.Fatalf("child did not observe lock contention\nstdout: %s\nstderr: %s", stdout.String(), stderr.String())
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			// The child is a separate pc process with an independent descriptor.
+			// It must not publish or prune until this lock is released.
+			_, doneErr := os.Stat(donePath)
+			_, targetErr := os.Stat(target)
+			if err := lock.Unlock(); err != nil {
+				t.Fatal(err)
+			}
+			if waitErr := cmd.Wait(); waitErr != nil {
+				t.Fatalf("child cache operation: %v\nstdout: %s\nstderr: %s", waitErr, stdout.String(), stderr.String())
+			}
+			if doneErr == nil || (mode == "write" && !os.IsNotExist(targetErr)) || (mode == "prune" && targetErr != nil) {
+				t.Fatalf("child changed cache while parent held the lock (done stat: %v, target stat: %v)", doneErr, targetErr)
+			}
+			if _, err := os.Stat(donePath); err != nil {
+				t.Fatalf("child did not finish after lock release: %v", err)
+			}
+			if mode == "write" {
+				if got := readCompCache(target)[compNodes]; len(got.Items) != 1 || got.Items[0].ID != "node" {
+					t.Fatalf("child-published cache = %#v, want node entry", got)
+				}
+			} else if _, err := os.Stat(target); !os.IsNotExist(err) {
+				t.Fatalf("child did not prune after lock release: %v", err)
+			}
+		})
+	}
+}
+
+func TestCompletionCachePruneThrottlePersistsAcrossProcesses(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Truncate(time.Second)
+	first := filepath.Join(dir, "completion-first.json")
+	writeExpiredCompletionFile(t, first, now)
+	runCompletionCacheProcess(t, "prune", dir, now)
+	if _, err := os.Stat(first); !os.IsNotExist(err) {
+		t.Fatalf("first process did not prune expired file: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, completionPruneStampName)); err != nil {
+		t.Fatalf("persistent prune stamp was not written: %v", err)
+	}
+
+	second := filepath.Join(dir, "completion-second.json")
+	writeExpiredCompletionFile(t, second, now)
+	// This is a fresh test-binary process with no in-memory throttle state.
+	runCompletionCacheProcess(t, "prune", dir, now.Add(completionPruneInterval/2))
+	if _, err := os.Stat(second); err != nil {
+		t.Fatalf("second process ignored persisted prune throttle: %v", err)
+	}
+
+	third := filepath.Join(dir, "completion-third.json")
+	writeExpiredCompletionFile(t, third, now)
+	runCompletionCacheProcess(t, "prune", dir, now.Add(completionPruneInterval+time.Second))
+	if _, err := os.Stat(third); !os.IsNotExist(err) {
+		t.Fatalf("pruning did not resume after the persisted interval: %v", err)
+	}
+}
+
+func TestCompletionCachePruneCursorReachesFilesPastFreshBatch(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Truncate(time.Second)
+	fresh, err := json.Marshal(map[string]compCacheEntry{
+		compGuests: {At: now, Items: []compEntry{{ID: "fresh"}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < maxCompletionPruneFiles; i++ {
+		suffix := strconv.Itoa(i)
+		if len(suffix) < 2 {
+			suffix = "0" + suffix
+		}
+		path := filepath.Join(dir, "completion-"+suffix+".json")
+		if err := os.WriteFile(path, fresh, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expired := filepath.Join(dir, "completion-zz.json")
+	writeExpiredCompletionFile(t, expired, now)
+
+	maybePruneExpiredCompletionCacheFiles(dir, now)
+	if _, err := os.Stat(expired); err != nil {
+		t.Fatalf("first bounded batch unexpectedly visited late file: %v", err)
+	}
+	maybePruneExpiredCompletionCacheFiles(dir, now.Add(completionPruneInterval+time.Second))
+	if _, err := os.Stat(expired); !os.IsNotExist(err) {
+		t.Fatalf("prune cursor starved the expired file after fresh entries: %v", err)
+	}
+}
+
+func TestCompletionCachePruneCursorAdvancesPastFreshBatch(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Truncate(time.Second)
+	writeFresh := func(path string, at time.Time) {
+		t.Helper()
+		contents, err := json.Marshal(map[string]compCacheEntry{
+			compGuests: {At: at, Items: []compEntry{{ID: "fresh"}}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, contents, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var earlyPaths []string
+	for i := 0; i < maxCompletionPruneFiles; i++ {
+		path := filepath.Join(dir, "completion-"+strconv.Itoa(1000+i)+".json")
+		writeFresh(path, now)
+		earlyPaths = append(earlyPaths, path)
+	}
+	expired := filepath.Join(dir, "completion-zzzz.json")
+	writeExpiredCompletionFile(t, expired, now)
+
+	maybePruneExpiredCompletionCacheFiles(dir, now)
+	if _, err := os.Stat(expired); err != nil {
+		t.Fatalf("first bounded batch unexpectedly reached the later file: %v", err)
+	}
+
+	secondSweep := now.Add(completionPruneInterval + time.Second)
+	for _, path := range earlyPaths {
+		writeFresh(path, secondSweep.Add(-time.Second))
+	}
+	maybePruneExpiredCompletionCacheFiles(dir, secondSweep)
+	if _, err := os.Stat(expired); !os.IsNotExist(err) {
+		t.Fatalf("prune cursor was starved by the refreshed first batch: %v", err)
+	}
+}
+
+func writeExpiredCompletionFile(t *testing.T, path string, now time.Time) {
+	t.Helper()
+	contents, err := json.Marshal(map[string]compCacheEntry{
+		compGuests: {At: now.Add(-2 * completionCacheTTL)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, contents, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+const completionProcessModeEnv = "PC_TEST_COMPLETION_PROCESS_MODE"
+const completionProcessDirEnv = "PC_TEST_COMPLETION_PROCESS_DIR"
+const completionProcessNowEnv = "PC_TEST_COMPLETION_PROCESS_NOW"
+
+func completionProcessEnv(mode, dir string, now time.Time) []string {
+	env := make([]string, 0, len(os.Environ())+3)
+	for _, item := range os.Environ() {
+		if strings.HasPrefix(item, completionProcessModeEnv+"=") || strings.HasPrefix(item, completionProcessDirEnv+"=") || strings.HasPrefix(item, completionProcessNowEnv+"=") {
+			continue
+		}
+		env = append(env, item)
+	}
+	env = append(env, completionProcessModeEnv+"="+mode, completionProcessDirEnv+"="+dir, completionProcessNowEnv+"="+strconv.FormatInt(now.UnixNano(), 10))
+	return env
+}
+
+func runCompletionCacheProcess(t *testing.T, mode, dir string, now time.Time) {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestCompletionCacheProcessHelper$")
+	cmd.Env = completionProcessEnv(mode, dir, now)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("completion cache child (%s): %v\n%s", mode, err, output)
+	}
+}
+
+func TestCompletionCacheProcessHelper(t *testing.T) {
+	mode := os.Getenv(completionProcessModeEnv)
+	if mode == "" {
+		return
+	}
+	dir := os.Getenv(completionProcessDirEnv)
+	originalTry := tryCompletionCacheLock
+	tryCompletionCacheLock = func(lock *flock.Flock) (bool, error) {
+		locked, err := originalTry(lock)
+		if !locked && err == nil {
+			_ = os.WriteFile(filepath.Join(dir, "child-contended"), nil, 0o600)
+		}
+		return locked, err
+	}
+	switch mode {
+	case "write":
+		writeCompCache(filepath.Join(dir, "completion-process.json"), compNodes, []compEntry{{ID: "node"}})
+	case "prune":
+		nanos, err := strconv.ParseInt(os.Getenv(completionProcessNowEnv), 10, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		maybePruneExpiredCompletionCacheFiles(dir, time.Unix(0, nanos))
+	default:
+		t.Fatalf("unknown completion helper mode %q", mode)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "child-done"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCompletionFreshCacheHitSkipsDirectoryPruning(t *testing.T) {
+	cacheRoot := isolateCache(t)
+	srv := completionServer(t, nil)
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	t.Setenv("PVE_CLI_CONFIG", configPath)
+	t.Setenv("PC_TEST_COMPLETION_SECRET", "secret")
+	if err := config.Save(configPath, &config.File{
+		CurrentContext: "home",
+		Contexts:       map[string]config.Context{"home": {Profile: "home"}},
+		Profiles: map[string]config.Profile{"home": {
+			Provider: "pve", Server: srv.URL,
+			Auth: config.AuthConfig{Type: "token", TokenID: "u@pam!c", SecretRef: "env:PC_TEST_COMPLETION_SECRET"},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f, err := config.Load(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings, err := config.Resolve(f, config.Overrides{Secret: "-", Warn: io.Discard})
+	if err != nil {
+		t.Fatal(err)
+	}
+	requestedPath := completionCachePath(settings)
+	if err := os.MkdirAll(filepath.Dir(requestedPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := json.Marshal(map[string]compCacheEntry{
+		compGuests: {At: time.Now(), Items: []compEntry{{ID: "100", Name: "cached"}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(requestedPath, fresh, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stalePath := filepath.Join(filepath.Dir(requestedPath), "completion-stale.json")
+	stale, err := json.Marshal(map[string]compCacheEntry{
+		compGuests: {At: time.Now().Add(-2 * completionCacheTTL), Items: []compEntry{{ID: "999"}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(stalePath, stale, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := loadCompletion(context.Background(), config.Overrides{}, compGuests)
+	if err != nil {
+		t.Fatalf("load fresh completion cache: %v", err)
+	}
+	if len(result.items) != 1 || result.items[0].Name != "cached" {
+		t.Errorf("fresh cache result = %#v, want cached item", result.items)
+	}
+	if _, err := os.Stat(stalePath); err != nil {
+		t.Errorf("fresh requested cache hit ran a directory sweep: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(cacheRoot, "pve-cli")); err != nil {
+		t.Errorf("cache directory missing: %v", err)
 	}
 }
 

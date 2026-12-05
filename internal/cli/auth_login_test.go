@@ -111,15 +111,15 @@ func TestAuthLoginTicketWritesTicketProfile(t *testing.T) {
 	}
 }
 
-func TestSuccessfulLoginRetiresOnlyUnreferencedKeyringSecret(t *testing.T) {
+func TestSuccessfulLoginRetainsReplacedKeyringSecrets(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		oldRef     string
-		shared     bool
-		wantDelete bool
+		name                 string
+		oldRef               string
+		shared               bool
+		wantRetentionWarning bool
 	}{
-		{name: "unreferenced keyring ref", oldRef: "keyring://legacy-service/old-account", wantDelete: true},
-		{name: "keyring ref still shared", oldRef: "keyring://legacy-service/old-account", shared: true},
+		{name: "unreferenced external keyring ref", oldRef: "keyring://legacy-service/old-account", wantRetentionWarning: true},
+		{name: "keyring ref still shared", oldRef: "keyring://legacy-service/old-account", shared: true, wantRetentionWarning: true},
 		{name: "non-keyring ref", oldRef: "env:PC_TEST_OLD_SECRET"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -151,22 +151,76 @@ func TestSuccessfulLoginRetiresOnlyUnreferencedKeyringSecret(t *testing.T) {
 			}
 			t.Cleanup(func() { deleteLoginCredential = previousDelete })
 
-			if _, err := runCLI(t, "auth", "login", "https://pve.example:8006",
-				"--token-id", "u@pam!new", "--token-secret", "new-secret", "--profile", "lab",
-				"--fingerprint", "sha256:"+strings.Repeat("ab", 32)); err != nil {
-				t.Fatalf("re-login: %v", err)
+			var loginErr error
+			stderr := captureStderr(t, func() {
+				_, loginErr = runCLI(t, "auth", "login", "https://pve.example:8006",
+					"--token-id", "u@pam!new", "--token-secret", "new-secret", "--profile", "lab",
+					"--fingerprint", "sha256:"+strings.Repeat("ab", 32))
+			})
+			if loginErr != nil {
+				t.Fatalf("re-login: %v", loginErr)
 			}
-			if got := len(deleted); (got == 1) != tc.wantDelete {
-				t.Errorf("keyring deletes = %v, wantDelete=%t", deleted, tc.wantDelete)
+			if got := strings.Contains(stderr, "previous keyring credential retained"); got != tc.wantRetentionWarning {
+				t.Errorf("retention warning = %t, want %t: %q", got, tc.wantRetentionWarning, stderr)
+			}
+			if len(deleted) != 0 {
+				t.Errorf("keyring deletes = %v, want no deletes of previously configured refs", deleted)
 			}
 			_, oldErr := keyring.Get("legacy-service", "old-account")
-			if tc.wantDelete && !errors.Is(oldErr, keyring.ErrNotFound) {
-				t.Errorf("superseded account still exists: %v", oldErr)
-			}
-			if !tc.wantDelete && oldErr != nil {
-				t.Errorf("shared or non-keyring account was removed: %v", oldErr)
+			if oldErr != nil {
+				t.Errorf("previous account was removed despite unknown external consumers: %v", oldErr)
 			}
 		})
+	}
+}
+
+func TestAuthLoginNoKeyringPreservesEnvironmentReference(t *testing.T) {
+	keyring.MockInitWithError(errors.New("keyring unavailable"))
+	t.Cleanup(keyring.MockInit)
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	t.Setenv("PVE_CLI_CONFIG", path)
+	t.Setenv("PVE_CLI_PROFILE", "")
+	t.Setenv("PVE_CLI_CONTEXT", "")
+	t.Setenv("PVE_CLI_SERVER", "")
+	t.Setenv("PVE_CLI_HEADERS", "")
+	t.Setenv("PC_TEST_NO_KEYRING_SECRET", "token-secret-from-env")
+
+	previousGet, previousSet, previousDelete := getLoginCredential, storeLoginCredential, deleteLoginCredential
+	getCalls, setCalls, deleteCalls := 0, 0, 0
+	getLoginCredential = func(string, string) (string, error) {
+		getCalls++
+		return "", errors.New("unexpected keyring get")
+	}
+	storeLoginCredential = func(string, string, string) error {
+		setCalls++
+		return errors.New("unexpected keyring set")
+	}
+	deleteLoginCredential = func(string, string) error {
+		deleteCalls++
+		return errors.New("unexpected keyring delete")
+	}
+	t.Cleanup(func() {
+		getLoginCredential, storeLoginCredential, deleteLoginCredential = previousGet, previousSet, previousDelete
+	})
+
+	if _, err := runCLI(t, "auth", "login", "https://pve.example:8006",
+		"--token-id", "svc@pve!cli", "--token-secret-ref", "env:PC_TEST_NO_KEYRING_SECRET",
+		"--no-keyring", "--fingerprint", "sha256:AB", "--profile", "lab"); err != nil {
+		t.Fatalf("keyring-free token login: %v", err)
+	}
+	if getCalls != 0 || setCalls != 0 || deleteCalls != 0 {
+		t.Errorf("keyring calls = get:%d set:%d delete:%d, want zero", getCalls, setCalls, deleteCalls)
+	}
+	f, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := f.Profiles["lab"].Auth
+	if got.SecretRef != "env:PC_TEST_NO_KEYRING_SECRET" || got.Secret != "" {
+		t.Errorf("saved auth = %+v, want only the supplied env secret reference", got)
+	}
+	if secret, err := config.ResolveSecretRef(got.SecretRef); err != nil || secret != "token-secret-from-env" {
+		t.Errorf("saved env reference resolves to %q, %v", secret, err)
 	}
 }
 
