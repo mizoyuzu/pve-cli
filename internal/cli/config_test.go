@@ -1239,9 +1239,9 @@ func TestConfigHeaderListOutputFormatPrecedenceWithoutCredentials(t *testing.T) 
 		flagFormat    string
 		wantFormat    string
 	}{
-		{name: "environment overrides profile", profileFormat: "json", envFormat: "yaml", wantFormat: "yaml"},
 		{name: "profile default", profileFormat: "yaml", wantFormat: "yaml"},
-		{name: "explicit flag wins", profileFormat: "json", envFormat: "json", flagFormat: "yaml", wantFormat: "yaml"},
+		{name: "environment JSON overrides profile YAML", profileFormat: "yaml", envFormat: "json", wantFormat: "json"},
+		{name: "explicit JSON overrides environment YAML", profileFormat: "yaml", envFormat: "yaml", flagFormat: "json", wantFormat: "json"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, err := config.Load(path)

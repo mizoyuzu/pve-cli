@@ -4,13 +4,26 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/gofrs/flock"
 	"github.com/zalando/go-keyring"
 )
+
+func useTicketCacheTestLockDir(t *testing.T) string {
+	t.Helper()
+	previous := ticketCacheLockDir
+	dir := t.TempDir()
+	ticketCacheLockDir = func() (string, error) { return dir, nil }
+	t.Cleanup(func() { ticketCacheLockDir = previous })
+	return dir
+}
 
 func TestKeyringTicketCacheKeyIncludesProvider(t *testing.T) {
 	if got := NewKeyringTicketCache("svc", "pbs", "https://h:8007/", "u@pbs").Key; got != "ticket:pbs:u@pbs@https://h:8007" {
@@ -51,6 +64,7 @@ func TestKeyringTicketCacheRoutedKeyCanonicalizesEndpoint(t *testing.T) {
 }
 
 func TestKeyringTicketCacheRoutedKeyPreservesEndpointPathCase(t *testing.T) {
+	useTicketCacheTestLockDir(t)
 	upper := NewKeyringTicketCache("svc", "pve", "https://h/Cluster", "u@pam", "same-route")
 	lower := NewKeyringTicketCache("svc", "pve", "https://h/cluster", "u@pam", "same-route")
 	if upper.Key == lower.Key {
@@ -114,6 +128,7 @@ func oldRoutedKeyV2(provider, user, server, route string) string {
 }
 
 func TestKeyringTicketCacheRoutedKeyCannotCollideWithHeaderlessServerFragment(t *testing.T) {
+	useTicketCacheTestLockDir(t)
 	headerless := NewKeyringTicketCache("svc", "pve", "https://h#headers=route-a", "u@pam")
 	routed := NewKeyringTicketCache("svc", "pve", "https://h", "u@pam", "route-a")
 	if headerless.Key == routed.Key {
@@ -133,6 +148,7 @@ func TestKeyringTicketCacheRoutedKeyCannotCollideWithHeaderlessServerFragment(t 
 
 // A ticket cached for one backend is never read for another on the same URL.
 func TestKeyringTicketCacheIsolatesProviders(t *testing.T) {
+	useTicketCacheTestLockDir(t)
 	keyring.MockInit()
 	NewKeyringTicketCache("svc", "pve", "https://h", "u@pam").Save(CachedTicket{User: "u@pam", Ticket: "T"})
 	if _, ok := NewKeyringTicketCache("svc", "pbs", "https://h", "u@pam").Load(); ok {
@@ -144,6 +160,7 @@ func TestKeyringTicketCacheIsolatesProviders(t *testing.T) {
 }
 
 func TestKeyringTicketCacheIsolatesHeaderRoutes(t *testing.T) {
+	useTicketCacheTestLockDir(t)
 	keyring.MockInit()
 	routeA := NewKeyringTicketCache("svc", "pve", "https://h", "u@pam", "fingerprint-a")
 	routeB := NewKeyringTicketCache("svc", "pve", "https://h", "u@pam", "fingerprint-b")
@@ -157,6 +174,7 @@ func TestKeyringTicketCacheIsolatesHeaderRoutes(t *testing.T) {
 }
 
 func TestKeyringTicketCacheRejectsOnlyTheExactTicket(t *testing.T) {
+	useTicketCacheTestLockDir(t)
 	keyring.MockInit()
 	cache := NewKeyringTicketCache("svc", "pve", "https://h", "u@pam", "route")
 	cache.Save(CachedTicket{User: "u@pam", Ticket: "T1"})
@@ -202,6 +220,7 @@ func TestKeyringTicketCacheRejectsOnlyTheExactTicket(t *testing.T) {
 }
 
 func TestKeyringTicketCacheRejectDoesNotMarkAReplacement(t *testing.T) {
+	useTicketCacheTestLockDir(t)
 	keyring.MockInit()
 	cache := NewKeyringTicketCache("svc", "pve", "https://h", "u@pam", "route")
 	cache.Save(CachedTicket{User: "u@pam", Ticket: "T2"})
@@ -215,6 +234,7 @@ func TestKeyringTicketCacheRejectDoesNotMarkAReplacement(t *testing.T) {
 }
 
 func TestKeyringTicketCacheRejectKeepsMarkerWhenConfirmationReadFails(t *testing.T) {
+	useTicketCacheTestLockDir(t)
 	cache := NewKeyringTicketCache("svc", "pve", "https://h", "u@pam", "route")
 	slotReads := 0
 	markerStored, markerDeleted := false, false
@@ -247,6 +267,7 @@ func TestKeyringTicketCacheRejectKeepsMarkerWhenConfirmationReadFails(t *testing
 }
 
 func TestKeyringTicketCacheRejectClearsMarkerAfterConfirmedReplacement(t *testing.T) {
+	useTicketCacheTestLockDir(t)
 	cache := NewKeyringTicketCache("svc", "pve", "https://h", "u@pam", "route")
 	slotReads := 0
 	markerStored, markerDeleted := false, false
@@ -276,6 +297,7 @@ func TestKeyringTicketCacheRejectClearsMarkerAfterConfirmedReplacement(t *testin
 }
 
 func TestKeyringTicketCacheDeleteKeepsMarkerWhenSlotDeleteFails(t *testing.T) {
+	useTicketCacheTestLockDir(t)
 	cache := NewKeyringTicketCache("svc", "pve", "https://h", "u@pam", "route")
 	markerDeleted := false
 	get := func(service, _ string) (string, error) {
@@ -299,6 +321,262 @@ func TestKeyringTicketCacheDeleteKeepsMarkerWhenSlotDeleteFails(t *testing.T) {
 }
 
 func TestKeyringTicketCacheSavePreservesRejectionRecordedAfterPublication(t *testing.T) {
+	useTicketCacheTestLockDir(t)
+	cache := NewKeyringTicketCache("svc", "pve", "https://h", "u@pam", "route")
+	entries := make(map[[2]string]string)
+	key := func(service, account string) [2]string { return [2]string{service, account} }
+	var entriesMu sync.Mutex
+	publishedT2 := make(chan struct{})
+	allowSaveToFinish := make(chan struct{})
+	get := func(service, account string) (string, error) {
+		entriesMu.Lock()
+		defer entriesMu.Unlock()
+		value, ok := entries[key(service, account)]
+		if !ok {
+			return "", keyring.ErrNotFound
+		}
+		return value, nil
+	}
+	set := func(service, account, value string) error {
+		entriesMu.Lock()
+		entries[key(service, account)] = value
+		entriesMu.Unlock()
+		if service == cache.Service && account == cache.Key && strings.Contains(value, `"ticket":"T2"`) {
+			close(publishedT2)
+			<-allowSaveToFinish
+		}
+		return nil
+	}
+	delete := func(service, account string) error {
+		entriesMu.Lock()
+		defer entriesMu.Unlock()
+		delete(entries, key(service, account))
+		return nil
+	}
+
+	cache.save(CachedTicket{User: "u@pam", Ticket: "T1"}, get, set, delete)
+	cache.reject("T1", get, set, delete)
+
+	saveDone := make(chan struct{})
+	go func() {
+		cache.save(CachedTicket{User: "u@pam", Ticket: "T2"}, get, set, delete)
+		close(saveDone)
+	}()
+	select {
+	case <-publishedT2:
+	case <-time.After(5 * time.Second):
+		close(allowSaveToFinish)
+		t.Fatal("Save did not publish T2 at the controlled point")
+	}
+	rejectStarted := make(chan struct{})
+	rejectDone := make(chan struct{})
+	go func() {
+		close(rejectStarted)
+		cache.reject("T2", get, set, delete)
+		close(rejectDone)
+	}()
+	<-rejectStarted
+	select {
+	case <-rejectDone:
+		close(allowSaveToFinish)
+		t.Fatal("Reject(T2) interleaved with Save's publication/cleanup section")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(allowSaveToFinish)
+	for name, done := range map[string]<-chan struct{}{"Save": saveDone, "Reject": rejectDone} {
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s did not finish", name)
+		}
+	}
+
+	entriesMu.Lock()
+	t2Marker, hasT2Marker := entries[key(ticketRejectionService, cache.rejectionAccount("T2"))]
+	_, hasT1Marker := entries[key(ticketRejectionService, cache.rejectionAccount("T1"))]
+	entriesMu.Unlock()
+	if !hasT2Marker || t2Marker != "rejected" {
+		t.Fatalf("Save erased the post-publication T2 rejection marker: %q, %t", t2Marker, hasT2Marker)
+	}
+	if hasT1Marker {
+		t.Fatal("Save did not clean the displaced T1 marker")
+	}
+	if _, ok := cache.load(get); ok {
+		t.Fatal("Load returned T2 after its post-publication rejection")
+	}
+}
+
+func TestKeyringTicketCacheSerializesConcurrentSaveAndCleansDisplacedTicket(t *testing.T) {
+	useTicketCacheTestLockDir(t)
+	cache := NewKeyringTicketCache("svc", "pve", "https://h", "u@pam", "route")
+	entries := make(map[[2]string]string)
+	key := func(service, account string) [2]string { return [2]string{service, account} }
+	var entriesMu sync.Mutex
+	entries[key(cache.Service, cache.Key)] = `{"user":"u@pam","ticket":"T0"}`
+	entries[key(ticketRejectionService, cache.rejectionAccount("T0"))] = "rejected"
+	get := func(service, account string) (string, error) {
+		entriesMu.Lock()
+		defer entriesMu.Unlock()
+		value, ok := entries[key(service, account)]
+		if !ok {
+			return "", keyring.ErrNotFound
+		}
+		return value, nil
+	}
+	deleteEntry := func(service, account string) error {
+		entriesMu.Lock()
+		defer entriesMu.Unlock()
+		delete(entries, key(service, account))
+		return nil
+	}
+	var firstSet sync.Once
+	releaseFirstSet := make(chan struct{})
+	firstSetEntered := make(chan struct{})
+	set := func(service, account, value string) error {
+		var ticket CachedTicket
+		isSlot := service == cache.Service && account == cache.Key
+		if isSlot {
+			if err := json.Unmarshal([]byte(value), &ticket); err != nil {
+				return err
+			}
+		}
+		entriesMu.Lock()
+		entries[key(service, account)] = value
+		entriesMu.Unlock()
+		if isSlot {
+			if ticket.Ticket == "T1" {
+				firstSet.Do(func() {
+					close(firstSetEntered)
+					<-releaseFirstSet
+				})
+			}
+		}
+		return nil
+	}
+
+	firstDone := make(chan struct{})
+	go func() {
+		cache.save(CachedTicket{User: "u@pam", Ticket: "T1"}, get, set, deleteEntry)
+		close(firstDone)
+	}()
+	select {
+	case <-firstSetEntered:
+	case <-time.After(5 * time.Second):
+		close(releaseFirstSet)
+		select {
+		case <-firstDone:
+		case <-time.After(5 * time.Second):
+		}
+		t.Fatal("first Save did not reach the controlled publication point")
+	}
+	secondStarted := make(chan struct{})
+	secondDone := make(chan struct{})
+	go func() {
+		close(secondStarted)
+		cache.save(CachedTicket{User: "u@pam", Ticket: "T2"}, get, set, deleteEntry)
+		close(secondDone)
+	}()
+	<-secondStarted
+	select {
+	case <-secondDone:
+		close(releaseFirstSet)
+		select {
+		case <-firstDone:
+		case <-time.After(5 * time.Second):
+		}
+		t.Fatal("second Save passed the first slot publication/cleanup sequence")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(releaseFirstSet)
+	for name, done := range map[string]<-chan struct{}{"first": firstDone, "second": secondDone} {
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s Save did not finish", name)
+		}
+	}
+
+	if got := entries[key(cache.Service, cache.Key)]; !strings.Contains(got, `"ticket":"T2"`) {
+		t.Fatalf("current ticket slot = %q, want T2", got)
+	}
+	for _, ticket := range []string{"T0", "T1"} {
+		if _, ok := entries[key(ticketRejectionService, cache.rejectionAccount(ticket))]; ok {
+			t.Errorf("displaced ticket %s rejection marker was not cleared", ticket)
+		}
+	}
+}
+
+func TestKeyringTicketCacheMutationWaitsForExternalSlotLock(t *testing.T) {
+	lockDir := useTicketCacheTestLockDir(t)
+	cache := NewKeyringTicketCache("svc", "pve", "https://h", "u@pam", "route")
+	path, err := ticketCacheMutationLockPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	holder := flock.New(path)
+	if err := holder.Lock(); err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Unlock()
+
+	entries := make(map[[2]string]string)
+	key := func(service, account string) [2]string { return [2]string{service, account} }
+	var entriesMu sync.Mutex
+	get := func(service, account string) (string, error) {
+		entriesMu.Lock()
+		defer entriesMu.Unlock()
+		value, ok := entries[key(service, account)]
+		if !ok {
+			return "", keyring.ErrNotFound
+		}
+		return value, nil
+	}
+	set := func(service, account, value string) error {
+		entriesMu.Lock()
+		defer entriesMu.Unlock()
+		entries[key(service, account)] = value
+		return nil
+	}
+	deleteEntry := func(service, account string) error {
+		entriesMu.Lock()
+		defer entriesMu.Unlock()
+		delete(entries, key(service, account))
+		return nil
+	}
+
+	started := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		close(started)
+		cache.save(CachedTicket{User: "u@pam", Ticket: "T1"}, get, set, deleteEntry)
+		close(done)
+	}()
+	<-started
+	select {
+	case <-done:
+		t.Fatal("slot mutation passed an independently-held OS file lock")
+	case <-time.After(50 * time.Millisecond):
+	}
+	if err := holder.Unlock(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("slot mutation did not continue after the OS file lock was released")
+	}
+	entriesMu.Lock()
+	got := entries[key(cache.Service, cache.Key)]
+	entriesMu.Unlock()
+	if !strings.Contains(got, `"ticket":"T1"`) {
+		t.Fatalf("slot after locked Save = %q, want T1 (lock dir %q)", got, lockDir)
+	}
+}
+
+func TestKeyringTicketCacheRemainsUsableWithoutOptionalLockPath(t *testing.T) {
+	previous := ticketCacheLockDir
+	ticketCacheLockDir = func() (string, error) { return "", errors.New("cache directory unavailable") }
+	t.Cleanup(func() { ticketCacheLockDir = previous })
 	cache := NewKeyringTicketCache("svc", "pve", "https://h", "u@pam", "route")
 	entries := make(map[[2]string]string)
 	key := func(service, account string) [2]string { return [2]string{service, account} }
@@ -319,23 +597,13 @@ func TestKeyringTicketCacheSavePreservesRejectionRecordedAfterPublication(t *tes
 	}
 
 	cache.save(CachedTicket{User: "u@pam", Ticket: "T1"}, get, set, delete)
-	cache.save(CachedTicket{User: "u@pam", Ticket: "T2"}, get, func(service, account, value string) error {
-		if err := set(service, account, value); err != nil {
-			return err
-		}
-		if service == cache.Service && account == cache.Key {
-			// Interleave Reject(T2) after Save published T2 but before it cleans
-			// the preceding T1 marker.
-			cache.reject("T2", get, set, delete)
-		}
-		return nil
-	}, delete)
-
-	if got, ok := entries[key(ticketRejectionService, cache.rejectionAccount("T2"))]; !ok || got != "rejected" {
-		t.Fatalf("Save erased the post-publication T2 rejection marker: %q, %t", got, ok)
+	cache.reject("T1", get, set, delete)
+	cache.save(CachedTicket{User: "u@pam", Ticket: "T2"}, get, set, delete)
+	if got, ok := cache.load(get); !ok || got.Ticket != "T2" {
+		t.Fatalf("cache stopped working without the optional lock path: %+v, %t", got, ok)
 	}
-	if _, ok := cache.load(get); ok {
-		t.Fatal("Load returned T2 after its post-publication rejection")
+	if _, ok := entries[key(ticketRejectionService, cache.rejectionAccount("T1"))]; !ok {
+		t.Fatal("unlocked fallback unexpectedly cleaned a marker without cross-process coordination")
 	}
 }
 

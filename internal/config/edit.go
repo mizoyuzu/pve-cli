@@ -99,11 +99,11 @@ func isProfileHeadersServerPath(keys []string) bool {
 }
 
 func isExactProfileHeadersPath(keys []string) bool {
-	return len(keys) == 3 && keys[0] == "profiles" && keys[1] != "" && strings.EqualFold(keys[2], "headers")
+	return len(keys) == 3 && keys[0] == "profiles" && strings.EqualFold(keys[2], "headers")
 }
 
 func isExactProfileHeadersServerPath(keys []string) bool {
-	return len(keys) == 3 && keys[0] == "profiles" && keys[1] != "" && strings.EqualFold(keys[2], "headers_server")
+	return len(keys) == 3 && keys[0] == "profiles" && strings.EqualFold(keys[2], "headers_server")
 }
 
 func isProfileEndpointPath(keys []string) bool {

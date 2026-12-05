@@ -477,6 +477,10 @@ func absoluteLoginConfigPath(path string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("resolve current directory for config lock: %w", err)
 	}
+	if filepath.Separator == '\\' && (strings.HasPrefix(path, `\`) || strings.HasPrefix(path, "/")) {
+		root := filepath.VolumeName(cwd) + string(filepath.Separator)
+		return root + strings.TrimLeft(path, `/\`), nil
+	}
 	volume := filepath.VolumeName(path)
 	if volume != "" {
 		if !strings.EqualFold(volume, filepath.VolumeName(cwd)) {

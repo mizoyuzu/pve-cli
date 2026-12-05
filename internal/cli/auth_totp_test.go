@@ -1025,6 +1025,7 @@ func TestAuthLoginReloadsHeadersBeforeSaving(t *testing.T) {
 		rebindSkipped       bool
 		normalizeDuplicates bool
 		invalidHeader       bool
+		invalidOldHeader    bool
 		wantRouteWarn       bool
 		wantCommitError     string
 	}{
@@ -1037,6 +1038,7 @@ func TestAuthLoginReloadsHeadersBeforeSaving(t *testing.T) {
 		{name: "case-duplicate saved headers normalize before reloaded comparison", headers: config.Headers{"X-Login-Route": "discarded", "x-login-route": "remove-me"}, normalizeDuplicates: true},
 		{name: "concurrent provider change aborts unverified route", reloadedProvider: "pdm", wantCommitError: "saved header route changed during login"},
 		{name: "invalid concurrently committed headers abort before save", invalidHeader: true, wantCommitError: `profile "tfa" headers: invalid header name`},
+		{name: "invalid headers bound to discarded endpoint do not block move", initialServer: "https://before.example:8006", invalidOldHeader: true},
 		{name: "rebound skipped route aborts safely", rebindSkipped: true, wantCommitError: "saved header route changed during login"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1077,6 +1079,9 @@ func TestAuthLoginReloadsHeadersBeforeSaving(t *testing.T) {
 			headers := tc.headers
 			if headers == nil && !tc.emptyHeaders {
 				headers = config.Headers{"X-Login-Route": "remove-me"}
+			}
+			if tc.invalidOldHeader {
+				headers = config.Headers{"Bad Header": "not-sent"}
 			}
 			initialServer := tc.initialServer
 			if initialServer == "" {
@@ -1153,7 +1158,7 @@ func TestAuthLoginReloadsHeadersBeforeSaving(t *testing.T) {
 			verifiedHeaders := append([]string(nil), gotHeaders...)
 			mu.Unlock()
 			wantVerifiedHeader := "remove-me"
-			if tc.rebindSkipped || tc.emptyHeaders {
+			if tc.rebindSkipped || tc.emptyHeaders || tc.invalidOldHeader {
 				wantVerifiedHeader = ""
 			}
 			if len(verifiedHeaders) != 2 {
@@ -1189,6 +1194,9 @@ func TestAuthLoginReloadsHeadersBeforeSaving(t *testing.T) {
 				if _, exists := f.Profiles["tfa"].Headers["X-Login-Route"]; exists {
 					t.Errorf("auth login restored a header removed during verification: %#v", f.Profiles["tfa"].Headers)
 				}
+			}
+			if tc.invalidOldHeader && len(f.Profiles["tfa"].Headers) != 0 {
+				t.Errorf("auth login retained invalid headers bound to the discarded endpoint: %#v", f.Profiles["tfa"].Headers)
 			}
 			if tc.rebindSkipped {
 				if got := f.Profiles["tfa"].Headers["X-Login-Route"]; got != "remove-me" {

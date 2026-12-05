@@ -242,7 +242,10 @@ func TestLoginConfigFileLockPathResolvesSymlinkBeforeDotDot(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("symlink creation may require elevated privileges on Windows")
 	}
-	base := t.TempDir()
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	realDir := filepath.Join(base, "real")
 	nestedDir := filepath.Join(realDir, "nested")
 	if err := os.MkdirAll(nestedDir, 0o700); err != nil {
@@ -278,7 +281,10 @@ func TestLoginConfigFileLockPathResolvesSymlinkBeforeDotDot(t *testing.T) {
 }
 
 func TestLoginConfigFileLockPathSupportsNonexistentConfig(t *testing.T) {
-	base := t.TempDir()
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	path := filepath.Join(base, "new", "config.yaml")
 	lockPath, err := loginConfigFileLockPath(path)
 	if err != nil {

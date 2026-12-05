@@ -379,6 +379,46 @@ profiles:
 	}
 }
 
+func TestGetValueRedactsHeadersForEmptyProfileName(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	contents := []byte(`profiles:
+  "":
+    headers:
+      X-API-Key: empty-profile-header-secret
+      X-Project-Route: gateway
+    headers_server: "https://user:pass@proxy.example/gateway?token=empty-profile-route-secret"
+`)
+	if err := os.WriteFile(path, contents, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, dotted := range []string{"profiles", "profiles..headers"} {
+		got, err := GetValue(path, dotted)
+		if err != nil {
+			t.Fatalf("GetValue(%q): %v", dotted, err)
+		}
+		for _, secret := range []string{"empty-profile-header-secret", "user:pass", "empty-profile-route-secret"} {
+			if strings.Contains(got, secret) {
+				t.Errorf("GetValue(%q) leaked %q: %s", dotted, secret, got)
+			}
+		}
+		if !strings.Contains(got, "***redacted***") {
+			t.Errorf("GetValue(%q) = %q, want sensitive header redaction", dotted, got)
+		}
+		if dotted == "profiles" && !strings.Contains(got, "https://proxy.example/gateway") {
+			t.Errorf("aggregate profiles read omitted sanitized headers_server: %s", got)
+		}
+	}
+
+	got, err := GetValue(path, "profiles..headers_server")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "https://user:pass@proxy.example/gateway?token=empty-profile-route-secret"; got != want {
+		t.Errorf("explicit headers_server scalar = %q, want %q", got, want)
+	}
+}
+
 func TestRedactAggregateValueSupportsBothYAMLMapForms(t *testing.T) {
 	for name, value := range map[string]any{
 		"string map": map[string]any{

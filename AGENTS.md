@@ -20,6 +20,15 @@ the code and must be preserved.
   for ad-hoc checks via `PVE_CLI_SERVER` / `PVE_CLI_TOKEN_ID` /
   `PVE_CLI_TOKEN_SECRET` / `PVE_CLI_TLS_FINGERPRINT` env vars.
 
+### Vendored flock delta
+
+`vendor/github.com/gofrs/flock` is pinned at v0.12.1 but carries a local
+AIX/Solaris fix: fcntl lock ownership is keyed by both device and inode, not
+inode alone. Keep the regression test in
+`vendor/github.com/gofrs/flock/flock_unix_fcntl_test.go`. Before regenerating
+`vendor/`, verify that the chosen upstream release includes this fix; otherwise
+the generated copy can reintroduce cross-device lock collisions.
+
 ## Key design decisions
 
 ### 1. Output: `json`/`yaml` is the stable scripting contract; the table is not

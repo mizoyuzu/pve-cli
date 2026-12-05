@@ -189,7 +189,7 @@ func newConfigHeaderCmd(a *app) *cobra.Command {
 				if err != nil {
 					return err
 				}
-				warnSensitiveHeaderArgvLine(args[0], "pc config header set")
+				warnSensitiveHeaderArgvLine(args[0])
 				name, value, err := config.ParseHeaderLine(args[0], "pc config header set")
 				if err != nil {
 					return err
@@ -312,12 +312,12 @@ func warnSensitiveHeaderArgv(name string) bool {
 	return true
 }
 
-func warnSensitiveHeaderArgvLine(line, source string) bool {
-	name, _, err := config.ParseHeaderLine(line, source)
-	if err != nil {
+func warnSensitiveHeaderArgvLine(line string) bool {
+	name, _, ok := strings.Cut(line, ":")
+	if !ok {
 		return false
 	}
-	return warnSensitiveHeaderArgv(name)
+	return warnSensitiveHeaderArgv(strings.TrimSpace(name))
 }
 
 func newConfigSetCmd() *cobra.Command {
@@ -652,7 +652,7 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 			ticketCached := false
 			if auth.Type == "ticket" {
 				existing := f.Profiles[profile]
-				ticketVerificationInitialSavedRoute, err = savedLoginHeaderRoute(profile, existing)
+				ticketVerificationInitialSavedRoute, err = savedLoginHeaderRoute(profile, existing, provider, server)
 				if err != nil {
 					return err
 				}
@@ -712,7 +712,7 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 							return err
 						}
 					}
-					reloadedSavedRoute, err := savedLoginHeaderRoute(profile, existing)
+					reloadedSavedRoute, err := savedLoginHeaderRoute(profile, existing, provider, server)
 					if err != nil {
 						return err
 					}
@@ -854,9 +854,9 @@ func newLoginHeaderRoute(provider, server string, headers config.Headers) loginH
 	}
 }
 
-func savedLoginHeaderRoute(profileName string, profile config.Profile) (loginHeaderRoute, error) {
+func savedLoginHeaderRoute(profileName string, profile config.Profile, provider, server string) (loginHeaderRoute, error) {
 	headers := profile.Headers
-	if len(headers) > 0 && !config.HeadersMatch(profile, profile.Provider, profile.Server) {
+	if len(headers) > 0 && !config.HeadersMatch(profile, provider, server) {
 		headers = nil
 	}
 	normalized, err := config.NormalizeHeaders(headers, fmt.Sprintf("profile %q headers", profileName))

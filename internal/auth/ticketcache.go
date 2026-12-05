@@ -1,17 +1,22 @@
 package auth
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ciroiriarte/pve-cli/internal/config"
+	"github.com/gofrs/flock"
 	"github.com/zalando/go-keyring"
 )
 
@@ -72,6 +77,88 @@ type KeyringTicketCache struct {
 
 const ticketRejectionService = "pve-cli-ticket-rejections-v1"
 
+const (
+	ticketCacheMutationLockName  = "ticket-cache-mutations-v1.lock"
+	ticketCacheMutationLockWait  = 250 * time.Millisecond
+	ticketCacheMutationLockRetry = 5 * time.Millisecond
+)
+
+// Keyring has no compare-and-swap operation. Serialize slot mutations both in
+// this process and, when the optional cache directory is available, across
+// processes. If the file lock cannot be used, mutations still work but skip
+// marker cleanup because it cannot be made safe without cross-process locking.
+var ticketCacheSlotMutationMu sync.Mutex
+
+// ticketCacheLockDir is a seam for tests. One stable lock file serializes all
+// ticket-slot mutations for this user and avoids one lock file per route.
+var ticketCacheLockDir = defaultTicketCacheLockDir
+
+func defaultTicketCacheLockDir() (string, error) {
+	dir, err := os.UserCacheDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "pve-cli", "ticket-cache-locks"), nil
+}
+
+func ticketCacheMutationLockPath() (string, error) {
+	dir, err := ticketCacheLockDir()
+	if err != nil {
+		return "", err
+	}
+	if dir == "" {
+		return "", errors.New("empty ticket cache lock directory")
+	}
+	return filepath.Join(dir, ticketCacheMutationLockName), nil
+}
+
+func acquireTicketCacheSlotFileLock() (func(), bool) {
+	path, err := ticketCacheMutationLockPath()
+	if err != nil {
+		return nil, false
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, false
+	}
+	lock := flock.New(path)
+	ctx, cancel := context.WithTimeout(context.Background(), ticketCacheMutationLockWait)
+	defer cancel()
+	locked, err := lock.TryLockContext(ctx, ticketCacheMutationLockRetry)
+	if err != nil || !locked {
+		_ = lock.Unlock()
+		return nil, false
+	}
+	return func() { _ = lock.Unlock() }, true
+}
+
+func tryTicketCacheSlotFileLock() (func(), bool) {
+	path, err := ticketCacheMutationLockPath()
+	if err != nil {
+		return nil, false
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, false
+	}
+	lock := flock.New(path)
+	locked, err := lock.TryLock()
+	if err != nil || !locked {
+		_ = lock.Unlock()
+		return nil, false
+	}
+	return func() { _ = lock.Unlock() }, true
+}
+
+func lockTicketCacheSlotMutation() (func(), bool) {
+	ticketCacheSlotMutationMu.Lock()
+	unlockFile, crossProcessSafe := acquireTicketCacheSlotFileLock()
+	return func() {
+		if crossProcessSafe && unlockFile != nil {
+			unlockFile()
+		}
+		ticketCacheSlotMutationMu.Unlock()
+	}, crossProcessSafe
+}
+
 // NewKeyringTicketCache returns the cache entry for user@server on provider
 // ("" means pve) under service. Header-routed tickets use a versioned digest
 // because keyring account names may be case-insensitive and the source fields
@@ -111,6 +198,15 @@ func NewKeyringTicketCache(service, provider, server, user string, route ...stri
 
 // Load reads the cached ticket, if any.
 func (k *KeyringTicketCache) Load() (CachedTicket, bool) {
+	ticketCacheSlotMutationMu.Lock()
+	defer ticketCacheSlotMutationMu.Unlock()
+
+	// Prefer a stable snapshot when the lock is immediately available. Never
+	// wait in Load: the bounded reread below is the fallback under contention.
+	unlock, locked := tryTicketCacheSlotFileLock()
+	if locked {
+		defer unlock()
+	}
 	return k.load(keyring.Get)
 }
 
@@ -171,14 +267,19 @@ func (k *KeyringTicketCache) save(
 	if err != nil {
 		return
 	}
+	unlock, crossProcessSafe := lockTicketCacheSlotMutation()
+	defer unlock()
+
 	previous, hadPrevious := k.read(get)
 	if err := set(k.Service, k.Key, string(b)); err != nil {
 		return
 	}
-	if hadPrevious && previous.Ticket != "" && previous.Ticket != c.Ticket {
+	current, stillCurrent := k.read(get)
+	if crossProcessSafe && stillCurrent && current.Ticket == c.Ticket && hadPrevious && previous.Ticket != "" && previous.Ticket != c.Ticket {
 		// The old ticket's marker no longer protects this slot. Do not clear a
 		// marker for c.Ticket: Reject may have recorded it after this Save
-		// published the new slot.
+		// published the new slot. Confirming the slot also avoids retiring a
+		// marker for a replacement already published by another writer.
 		_ = delete(ticketRejectionService, k.rejectionAccount(previous.Ticket))
 	}
 }
@@ -192,22 +293,28 @@ func (k *KeyringTicketCache) delete(
 	get func(string, string) (string, error),
 	delete func(string, string) error,
 ) {
+	unlock, crossProcessSafe := lockTicketCacheSlotMutation()
+	defer unlock()
+
 	previous, hadPrevious := k.read(get)
 	err := delete(k.Service, k.Key)
 	if err != nil && !errors.Is(err, keyring.ErrNotFound) {
 		return
 	}
-	if hadPrevious && previous.Ticket != "" {
+	current, stillPresent := k.read(get)
+	if crossProcessSafe && hadPrevious && previous.Ticket != "" && (!stillPresent || current.Ticket != previous.Ticket) {
 		_ = delete(ticketRejectionService, k.rejectionAccount(previous.Ticket))
 	}
 }
 
 // Reject adds a persistent marker for exactly ticket under this cache key.
 // Neither the marker account nor its service contains the bearer ticket. The
-// slot is checked both before and after publishing the marker so a concurrent
-// replacement is never overwritten or retired. Keyring backends expose no
-// compare-and-swap operation, so writing the rejection into the slot itself
-// would risk replacing a newer ticket between Get and Set.
+// slot is checked both before and after publishing the marker. With the
+// cross-process lock held, a replacement cannot race marker cleanup; if the
+// optional lock is unavailable, the marker is retained rather than cleaned.
+// Keyring backends expose no compare-and-swap operation, so writing the
+// rejection into the slot itself could replace a newer ticket between Get and
+// Set.
 func (k *KeyringTicketCache) Reject(ticket string) {
 	k.reject(ticket, keyring.Get, keyring.Set, keyring.Delete)
 }
@@ -221,6 +328,9 @@ func (k *KeyringTicketCache) reject(
 	if k == nil || ticket == "" {
 		return
 	}
+	unlock, crossProcessSafe := lockTicketCacheSlotMutation()
+	defer unlock()
+
 	cached, ok := k.read(get)
 	if !ok || cached.Ticket != ticket {
 		return
@@ -231,7 +341,9 @@ func (k *KeyringTicketCache) reject(
 	}
 	value, err := get(k.Service, k.Key)
 	if errors.Is(err, keyring.ErrNotFound) || (err == nil && value == "") {
-		_ = delete(ticketRejectionService, account)
+		if crossProcessSafe {
+			_ = delete(ticketRejectionService, account)
+		}
 		return
 	}
 	if err != nil {
@@ -243,7 +355,7 @@ func (k *KeyringTicketCache) reject(
 	if json.Unmarshal([]byte(value), &current) != nil {
 		return
 	}
-	if current.Ticket != ticket {
+	if crossProcessSafe && current.Ticket != ticket {
 		_ = delete(ticketRejectionService, account)
 	}
 }

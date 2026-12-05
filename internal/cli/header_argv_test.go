@@ -103,6 +103,39 @@ func TestSensitiveGlobalHeaderWarningPrecedesLaterValidationError(t *testing.T) 
 	}
 }
 
+func TestMalformedSensitiveGlobalHeaderStillWarnsBeforeValidation(t *testing.T) {
+	withTempConfig(t)
+	t.Setenv("PVE_CLI_PROFILE", "")
+	t.Setenv("PVE_CLI_CONTEXT", "")
+	t.Setenv("PVE_CLI_HEADERS", "")
+	const secret = "malformed-header-value-must-not-appear-3619"
+	const name = "X-API-Key"
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write([]byte(`{"data":{}}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	var runErr error
+	stderr := captureStderr(t, func() {
+		_, runErr = runCLI(t, "--server", srv.URL, "--token-id", "u@pam!cli", "--token-secret-ref", "env:PC_TEST_SECRET",
+			"--header", name+": bad\n"+secret, "raw", "version")
+	})
+	if runErr == nil || !strings.Contains(runErr.Error(), "value must not contain control bytes") {
+		t.Fatalf("invalid sensitive --header error = %v, want value validation error", runErr)
+	}
+	if got := strings.Count(stderr, "credential-like custom header values supplied on argv"); got != 1 {
+		t.Errorf("credential-like header warning count = %d, want 1: %q", got, stderr)
+	}
+	if strings.Contains(stderr, name) || strings.Contains(stderr, secret) {
+		t.Errorf("warning exposed header name or value: %q", stderr)
+	}
+	if got := hits.Load(); got != 0 {
+		t.Errorf("invalid sensitive --header sent %d network requests before failing", got)
+	}
+}
+
 func TestSensitiveConfigHeaderSetArgvWarnsWithoutExposingValue(t *testing.T) {
 	path := withTempConfig(t)
 	t.Setenv("PVE_CLI_PROFILE", "")

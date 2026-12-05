@@ -246,6 +246,13 @@ These locks prevent conflicting edits only among current `pc` writers that
 honor them; older binaries and external whole-file editors do not participate
 and can still overwrite newer config, including restoring removed headers.
 
+On Unix, the persistent sibling lock is created with owner-only mode `0600`.
+Consequently, a shared operator-managed config directory may grant another
+identity access to the YAML while still preventing it from opening the lock.
+This is intentional: `pc` does not currently define a safe cross-identity lock
+ownership or permission model. Use one operating-system identity for writers or
+separate config files; do not widen the lock permissions as a workaround.
+
 ### API token (recommended)
 
 Non-interactive and CSRF-free. Create one in **Datacenter → Permissions → API
@@ -384,10 +391,14 @@ its auth key changed), the provider writes a persistent rejection marker for
 that exact ticket and retries with a password login. The marker's account is a
 hash of the cache key and ticket, never the raw bearer ticket. It does not
 overwrite the cache slot, so a newer ticket published concurrently remains
-loadable. Replacing or deleting a slot clears its corresponding marker; a new
-ticket value also clears an older marker for that exact value. A verified
-plain-password login marks the prior same-route cached TFA ticket rejected only
-after the profile commit succeeds.
+loadable. When the optional per-user ticket-cache lock is available, replacing
+or deleting a slot clears the marker for the displaced ticket. It never clears
+the marker for the ticket currently being published, so a concurrent rejection
+of that ticket remains effective. If the lock path is unavailable, cache
+operations continue but skip marker cleanup; any stale marker is scoped to its
+exact ticket and does not affect a different ticket. A verified plain-password
+login marks the prior same-route cached TFA ticket rejected only after the
+profile commit succeeds.
 `auth login` refuses a non-loopback `http://` server, and warns when a
 recovery key is given on the command line. Proxmox tickets expire after 2 h, so
 after ~2 h without any command the next one needs a new code: it prompts on a terminal, takes
