@@ -394,11 +394,11 @@ overwrite the cache slot, so a newer ticket published concurrently remains
 loadable. When the optional per-user ticket-cache lock is available, replacing
 or deleting a slot clears the marker for the displaced ticket. It never clears
 the marker for the ticket currently being published, so a concurrent rejection
-of that ticket remains effective. If the lock path is unavailable, cache
-operations continue but skip marker cleanup; any stale marker is scoped to its
-exact ticket and does not affect a different ticket. A verified plain-password
-login marks the prior same-route cached TFA ticket rejected only after the
-profile commit succeeds.
+of that ticket remains effective. If the lock path is unavailable, best-effort
+saves and rejections continue without marker cleanup, and slot deletion is
+skipped; any stale marker is scoped to its exact ticket and does not affect a
+different ticket. A verified plain-password login marks the prior same-route
+cached TFA ticket rejected only after the profile commit succeeds.
 `auth login` refuses a non-loopback `http://` server, and warns when a
 recovery key is given on the command line. Proxmox tickets expire after 2 h, so
 after ~2 h without any command the next one needs a new code: it prompts on a terminal, takes

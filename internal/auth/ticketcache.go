@@ -1,7 +1,6 @@
 package auth
 
 import (
-	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -78,15 +77,13 @@ type KeyringTicketCache struct {
 const ticketRejectionService = "pve-cli-ticket-rejections-v1"
 
 const (
-	ticketCacheMutationLockName  = "ticket-cache-mutations-v1.lock"
-	ticketCacheMutationLockWait  = 250 * time.Millisecond
-	ticketCacheMutationLockRetry = 5 * time.Millisecond
+	ticketCacheMutationLockName = "ticket-cache-mutations-v1.lock"
 )
 
 // Keyring has no compare-and-swap operation. Serialize slot mutations both in
 // this process and, when the optional cache directory is available, across
-// processes. If the file lock cannot be used, mutations still work but skip
-// marker cleanup because it cannot be made safe without cross-process locking.
+// processes. If the file lock cannot be used, best-effort saves and rejections
+// still work but marker cleanup and destructive slot deletion are skipped.
 var ticketCacheSlotMutationMu sync.Mutex
 
 // ticketCacheLockDir is a seam for tests. One stable lock file serializes all
@@ -121,10 +118,7 @@ func acquireTicketCacheSlotFileLock() (func(), bool) {
 		return nil, false
 	}
 	lock := flock.New(path)
-	ctx, cancel := context.WithTimeout(context.Background(), ticketCacheMutationLockWait)
-	defer cancel()
-	locked, err := lock.TryLockContext(ctx, ticketCacheMutationLockRetry)
-	if err != nil || !locked {
+	if err := lock.Lock(); err != nil {
 		_ = lock.Unlock()
 		return nil, false
 	}
@@ -284,7 +278,8 @@ func (k *KeyringTicketCache) save(
 	}
 }
 
-// Delete removes the cached ticket; errors (e.g. no entry) are ignored.
+// Delete removes the cached ticket when the mutation lock is available; errors
+// (e.g. no entry) are ignored.
 func (k *KeyringTicketCache) Delete() {
 	k.delete(keyring.Get, keyring.Delete)
 }
@@ -295,6 +290,11 @@ func (k *KeyringTicketCache) delete(
 ) {
 	unlock, crossProcessSafe := lockTicketCacheSlotMutation()
 	defer unlock()
+	if !crossProcessSafe {
+		// Without serialization, deleting the slot could erase a replacement
+		// published by another process after the initial read.
+		return
+	}
 
 	previous, hadPrevious := k.read(get)
 	err := delete(k.Service, k.Key)

@@ -1,11 +1,16 @@
 package auth
 
 import (
+	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -513,11 +518,58 @@ func TestKeyringTicketCacheMutationWaitsForExternalSlotLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	holder := flock.New(path)
-	if err := holder.Lock(); err != nil {
+	heldPath := filepath.Join(lockDir, "child-lock-held")
+	releasePath := filepath.Join(lockDir, "child-lock-release")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestKeyringTicketCacheFileLockHelper$")
+	cmd.Env = ticketCacheLockHelperEnv(path, lockDir)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	defer holder.Unlock()
+	childDone := make(chan error, 1)
+	go func() { childDone <- cmd.Wait() }()
+	childWaited := false
+	releaseChild := func() { _ = os.WriteFile(releasePath, nil, 0o600) }
+	saveDone := make(chan struct{})
+	saveStarted := false
+	t.Cleanup(func() {
+		releaseChild()
+		cancel()
+		if !childWaited {
+			select {
+			case <-childDone:
+				childWaited = true
+			case <-time.After(5 * time.Second):
+				t.Errorf("ticket-cache lock holder did not exit: %s", stderr.String())
+			}
+		}
+		if saveStarted {
+			select {
+			case <-saveDone:
+			case <-time.After(5 * time.Second):
+				t.Error("ticket-cache Save did not exit during cleanup")
+			}
+		}
+	})
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(heldPath); err == nil {
+			break
+		}
+		select {
+		case err := <-childDone:
+			childWaited = true
+			t.Fatalf("ticket-cache lock helper exited before acquiring the lock: %v (%s)", err, stderr.String())
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("ticket-cache lock helper did not acquire the lock: %s", stderr.String())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 
 	entries := make(map[[2]string]string)
 	key := func(service, account string) [2]string { return [2]string{service, account} }
@@ -545,23 +597,31 @@ func TestKeyringTicketCacheMutationWaitsForExternalSlotLock(t *testing.T) {
 	}
 
 	started := make(chan struct{})
-	done := make(chan struct{})
+	saveDone = make(chan struct{})
 	go func() {
 		close(started)
 		cache.save(CachedTicket{User: "u@pam", Ticket: "T1"}, get, set, deleteEntry)
-		close(done)
+		close(saveDone)
 	}()
+	saveStarted = true
 	<-started
 	select {
-	case <-done:
-		t.Fatal("slot mutation passed an independently-held OS file lock")
+	case <-saveDone:
+		t.Fatal("slot mutation bypassed an independently-held process lock")
 	case <-time.After(50 * time.Millisecond):
 	}
-	if err := holder.Unlock(); err != nil {
-		t.Fatal(err)
+	releaseChild()
+	select {
+	case err := <-childDone:
+		childWaited = true
+		if err != nil {
+			t.Fatalf("ticket-cache lock helper: %v (%s)", err, stderr.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("ticket-cache lock helper did not release its lock: %s", stderr.String())
 	}
 	select {
-	case <-done:
+	case <-saveDone:
 	case <-time.After(5 * time.Second):
 		t.Fatal("slot mutation did not continue after the OS file lock was released")
 	}
@@ -570,6 +630,59 @@ func TestKeyringTicketCacheMutationWaitsForExternalSlotLock(t *testing.T) {
 	entriesMu.Unlock()
 	if !strings.Contains(got, `"ticket":"T1"`) {
 		t.Fatalf("slot after locked Save = %q, want T1 (lock dir %q)", got, lockDir)
+	}
+}
+
+const (
+	ticketCacheLockHelperModeEnv = "PC_TEST_TICKET_CACHE_LOCK_HELPER"
+	ticketCacheLockHelperPathEnv = "PC_TEST_TICKET_CACHE_LOCK_PATH"
+	ticketCacheLockHelperDirEnv  = "PC_TEST_TICKET_CACHE_LOCK_DIR"
+)
+
+func ticketCacheLockHelperEnv(path, dir string) []string {
+	keys := []string{ticketCacheLockHelperModeEnv, ticketCacheLockHelperPathEnv, ticketCacheLockHelperDirEnv}
+	env := make([]string, 0, len(os.Environ())+len(keys))
+	for _, item := range os.Environ() {
+		remove := false
+		for _, key := range keys {
+			if strings.HasPrefix(item, key+"=") {
+				remove = true
+				break
+			}
+		}
+		if !remove {
+			env = append(env, item)
+		}
+	}
+	return append(env,
+		ticketCacheLockHelperModeEnv+"=1",
+		ticketCacheLockHelperPathEnv+"="+path,
+		ticketCacheLockHelperDirEnv+"="+dir,
+	)
+}
+
+func TestKeyringTicketCacheFileLockHelper(t *testing.T) {
+	if os.Getenv(ticketCacheLockHelperModeEnv) != "1" {
+		return
+	}
+	lock := flock.New(os.Getenv(ticketCacheLockHelperPathEnv))
+	if err := lock.Lock(); err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Unlock()
+	dir := os.Getenv(ticketCacheLockHelperDirEnv)
+	if err := os.WriteFile(filepath.Join(dir, "child-lock-held"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "child-lock-release")); err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for parent to release ticket-cache test lock")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 
