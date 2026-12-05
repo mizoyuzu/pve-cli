@@ -10,6 +10,7 @@ package flock
 import (
 	"errors"
 	"os"
+	"runtime"
 
 	"golang.org/x/sys/unix"
 )
@@ -164,6 +165,13 @@ retry:
 
 	switch {
 	case errors.Is(err, unix.EWOULDBLOCK):
+		// Linux may drop the existing shared flock when a non-blocking
+		// shared-to-exclusive conversion fails. Do not retain stale local mode
+		// bookkeeping that would let a later TryRLock skip the syscall.
+		if runtime.GOOS == "linux" && flag == unix.LOCK_EX && f.r {
+			f.r = false
+			f.resetFh()
+		}
 		return false, nil
 	case err == nil:
 		if locked == &f.l {

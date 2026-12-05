@@ -28,11 +28,15 @@ type synchronizedTicketCache struct {
 	rejected map[string]struct{}
 }
 
-type failingContextTicketCache struct{ err error }
+type failingContextTicketCache struct {
+	err    error
+	ticket CachedTicket
+	has    bool
+}
 
-func (*failingContextTicketCache) Load() (CachedTicket, bool) { return CachedTicket{}, false }
-func (*failingContextTicketCache) Save(CachedTicket)          {}
-func (*failingContextTicketCache) Delete()                    {}
+func (c *failingContextTicketCache) Load() (CachedTicket, bool) { return c.ticket, c.has }
+func (*failingContextTicketCache) Save(CachedTicket)            {}
+func (*failingContextTicketCache) Delete()                      {}
 func (c *failingContextTicketCache) SaveContext(context.Context, CachedTicket) error {
 	return &TicketCacheLockError{err: c.err}
 }
@@ -128,6 +132,56 @@ func TestTicketProviderPropagatesTicketCacheLockFailure(t *testing.T) {
 	var persistenceErr *ticketCachePersistenceError
 	if !errors.As(err, &persistenceErr) || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("ticket save error = %v, want propagated bounded cache-lock failure", err)
+	}
+}
+
+func TestTicketRenewalCacheLockFailureKeepsRenewedRequestAuthenticated(t *testing.T) {
+	for _, mode := range []string{"in-memory", "cached"} {
+		t.Run(mode, func(t *testing.T) {
+			s := &renewServer{}
+			srv := s.start(t)
+			cache := &failingContextTicketCache{err: context.DeadlineExceeded}
+			tp, err := NewTicket(srv.URL, tfaUser, tfaPassword, srv.Client())
+			if err != nil {
+				t.Fatal(err)
+			}
+			issued := time.Now().Add(-70 * time.Minute)
+			password := "PVE:in-memory"
+			if mode == "in-memory" {
+				tp.cookies = []*http.Cookie{{Name: "PVEAuthCookie", Value: password}}
+				tp.csrf = "old-csrf"
+				tp.ticket = password
+				tp.issued = issued
+				tp.tfaChain = true
+			} else {
+				password = "PVE:cached"
+				cache.ticket = CachedTicket{
+					User: tfaUser, Ticket: password, CSRF: "old-csrf", Issued: issued,
+					Cookies: []CachedCookie{{Name: "PVEAuthCookie", Value: password}},
+				}
+				cache.has = true
+			}
+			tp.Cache = cache
+
+			req, err := http.NewRequest(http.MethodPut, "http://example.test/", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := tp.Apply(req, true); err != nil {
+				t.Fatalf("Apply after successful renewal: %v", err)
+			}
+			cookie, err := req.Cookie("PVEAuthCookie")
+			if err != nil || cookie.Value != "PVE:t1" {
+				t.Errorf("renewed auth cookie = %v, %v; want PVE:t1", cookie, err)
+			}
+			if got := req.Header.Get("CSRFPreventionToken"); got != "c" {
+				t.Errorf("renewed CSRF token = %q, want c", got)
+			}
+			passwords := s.passwordSnapshot()
+			if len(passwords) != 1 || passwords[0] != password {
+				t.Errorf("renewal/password requests = %q, want only renewal with %q", passwords, password)
+			}
+		})
 	}
 }
 

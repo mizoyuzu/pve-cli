@@ -289,10 +289,6 @@ func (t *TicketProvider) login(ctx context.Context, useCache bool) error {
 				// renewing again on the next request.
 				return nil
 			}
-			var cacheErr *ticketCachePersistenceError
-			if errors.As(err, &cacheErr) {
-				return err
-			}
 			if !rejected(err) {
 				return nil
 			}
@@ -318,10 +314,6 @@ func (t *TicketProvider) login(ctx context.Context, useCache bool) error {
 				err := t.renew(ctx, c.Ticket)
 				if err == nil {
 					return nil
-				}
-				var cacheErr *ticketCachePersistenceError
-				if errors.As(err, &cacheErr) {
-					return err
 				}
 				if !rejected(err) {
 					adopt() // transient failure: the cached ticket is still valid
@@ -442,9 +434,11 @@ func (t *TicketProvider) renew(ctx context.Context, ticket string) error {
 	}
 	t.set(res.cookies, res.csrf, res.ticket, t.clock())
 	if t.tfaChain {
-		if err := t.save(ctx); err != nil {
-			return err
-		}
+		// A routine renewal has already produced a usable in-memory ticket.
+		// Cache lock contention must not fail the authenticated request; unlike
+		// the initial TFA password login below, the caller did not consume a
+		// one-time code to obtain this ticket.
+		_ = t.save(ctx)
 	}
 	return nil
 }

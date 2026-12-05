@@ -33,6 +33,7 @@ Keep the regression tests in `flock_unix_fcntl_test.go` and
 the locking tests):
 
 ```sh
+go test github.com/gofrs/flock # native Linux exercises flock_unix_test.go
 GOOS=aix GOARCH=ppc64 go test github.com/gofrs/flock
 GOOS=solaris GOARCH=amd64 go test github.com/gofrs/flock
 ```
@@ -191,8 +192,12 @@ same-route ticket is confirmed in the keyring; a failed/contended lock wait
 must be reported as such. An unavailable keyring remains best-effort but must
 not be described as a cached ticket. Ticket persistence waits are bounded and
 observe the command context so a stalled lock holder cannot delay login after
-Proxmox consumes a recovery code. Other best-effort marker/deletion operations
-also have bounded waits and skip unsafe mutations. The shared lock namespace is
+Proxmox consumes a recovery code. Initial TFA password-login persistence remains
+fail-closed, while routine renewal persistence is best-effort and the renewed
+in-memory ticket still authenticates the current request. Failure to retire a
+previous ticket after a successful plain-password login is surfaced as a warning
+without failing login. Other best-effort marker/deletion operations also have
+bounded waits and skip unsafe mutations. The shared lock namespace is
 per OS user and must not depend on XDG cache settings. Never cache an unverified
 route or expose credentials on lookup errors.
 Login failures are `*protocol.APIError`s, which the transport returns without

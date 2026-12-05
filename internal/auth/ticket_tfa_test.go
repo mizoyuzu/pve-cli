@@ -149,6 +149,25 @@ func TestTicketTFAChallengeWithOTP(t *testing.T) {
 	}
 }
 
+func TestTicketTFAPasswordLoginStillPropagatesCacheLockFailure(t *testing.T) {
+	s := &tfaServer{}
+	tp, _ := newTFA(t, s)
+	tp.OTP = tfaCode
+	tp.Cache = &failingContextTicketCache{err: context.DeadlineExceeded}
+
+	if _, err := applyGet(t, tp); err == nil {
+		t.Fatal("TFA password login succeeded despite failing to persist its one-time-code ticket")
+	} else {
+		var persistenceErr *ticketCachePersistenceError
+		if !errors.As(err, &persistenceErr) || !IsTicketCacheLockError(err) {
+			t.Fatalf("TFA login error = %v, want propagated ticket-cache lock failure", err)
+		}
+	}
+	if len(s.posts) != 2 || s.posts[1]["password"] != "totp:"+tfaCode {
+		t.Fatalf("TFA login requests = %#v, want password and consumed one-time code", s.posts)
+	}
+}
+
 func TestTicketTFAPDMShape(t *testing.T) {
 	s := &tfaServer{pdmShape: true}
 	tp, _ := newTFA(t, s)

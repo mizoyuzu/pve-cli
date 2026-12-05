@@ -217,6 +217,8 @@ func TestLiveCompletionReturnsSuggestionsWhenCacheLockIsContended(t *testing.T) 
 	t.Setenv("PVE_CLI_CONFIG", configPath)
 	t.Setenv("PVE_CLI_PROFILE", "")
 	t.Setenv("PVE_CLI_CONTEXT", "")
+	t.Setenv("PVE_CLI_INSECURE", "")
+	t.Setenv("PVE_CLI_TLS_FINGERPRINT", "")
 	t.Setenv("PC_TEST_COMPLETION_SECRET", "secret")
 	if err := config.Save(configPath, &config.File{
 		CurrentContext: "home",

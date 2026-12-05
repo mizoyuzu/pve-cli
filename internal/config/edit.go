@@ -107,19 +107,35 @@ func UpdateProfileHeaders(path, profileName string, headers Headers, headersServ
 	if len(document.Content) != 1 || document.Content[0].Kind != yaml.MappingNode {
 		return fmt.Errorf("parse config %s: expected a YAML mapping", path)
 	}
-	profiles, ok := yamlMappingValue(document.Content[0], "profiles")
-	if !ok || profiles.Kind != yaml.MappingNode {
+	root := document.Content[0]
+	profilesNode, ok := yamlMappingValue(root, "profiles")
+	if !ok {
 		return fmt.Errorf("profile %q not found in config", profileName)
 	}
-	profile, ok := yamlMappingValue(profiles, profileName)
-	if !ok || profile.Kind != yaml.MappingNode {
+	if profilesNode.Kind == yaml.AliasNode {
+		return unsupportedProfileHeaderEditError()
+	}
+	if profilesNode.Kind != yaml.MappingNode {
 		return fmt.Errorf("profile %q not found in config", profileName)
 	}
-
-	if err := updateYAMLHeaderMap(profile, headers); err != nil {
+	profileNode, ok := yamlMappingValue(profilesNode, profileName)
+	if !ok {
+		return fmt.Errorf("profile %q not found in config", profileName)
+	}
+	if profileNode.Kind == yaml.AliasNode {
+		return unsupportedProfileHeaderEditError()
+	}
+	if profileNode.Kind != yaml.MappingNode {
+		return fmt.Errorf("profile %q not found in config", profileName)
+	}
+	if err := validateProfileHeaderEdit(root, profilesNode, profileNode); err != nil {
 		return err
 	}
-	if err := updateYAMLMappingScalar(profile, "headers_server", headersServer); err != nil {
+
+	if err := updateYAMLHeaderMap(profileNode, headers); err != nil {
+		return err
+	}
+	if err := updateYAMLMappingScalar(profileNode, "headers_server", headersServer); err != nil {
 		return err
 	}
 
@@ -133,6 +149,100 @@ func UpdateProfileHeaders(path, profileName string, headers Headers, headersServ
 		return err
 	}
 	return writeConfigFile(path, encoded.Bytes())
+}
+
+// validateProfileHeaderEdit rejects YAML features that make an in-place edit
+// affect other profiles or leave inherited values effective. Materializing
+// aliases would discard comment/style details, so ask users to edit those
+// configurations directly instead.
+func validateProfileHeaderEdit(root, profiles, profile *yaml.Node) error {
+	if root.Anchor != "" || profiles.Anchor != "" || profile.Anchor != "" ||
+		root.Kind == yaml.AliasNode || profiles.Kind == yaml.AliasNode || profile.Kind == yaml.AliasNode ||
+		yamlMappingHasMergeKey(profile) {
+		return unsupportedProfileHeaderEditError()
+	}
+
+	// Every field the edit writes is checked, including its mapping key:
+	// headers (a mapping) and headers_server (a scalar). An anchor or alias on
+	// either node, on any child, or a merge key in the header map would make an
+	// in-place edit affect another profile or leave inherited values effective.
+	selected := map[*yaml.Node]struct{}{profile: {}}
+	for _, name := range []string{"headers", "headers_server"} {
+		for _, index := range yamlMappingIndices(profile, name) {
+			key, value := profile.Content[index], profile.Content[index+1]
+			selected[key] = struct{}{}
+			collectYAMLNodes(value, selected)
+			if yamlSubtreeHasYAMLReferences(key) || yamlSubtreeHasYAMLReferences(value) {
+				return unsupportedProfileHeaderEditError()
+			}
+			if name == "headers" && yamlMappingHasMergeKey(value) {
+				return unsupportedProfileHeaderEditError()
+			}
+		}
+	}
+	if yamlHasAliasTo(root, selected) {
+		return unsupportedProfileHeaderEditError()
+	}
+	return nil
+}
+
+func unsupportedProfileHeaderEditError() error {
+	return fmt.Errorf("custom header edits do not support YAML anchors, aliases, or merge keys around the selected profile; edit the config file directly")
+}
+
+func yamlMappingHasMergeKey(mapping *yaml.Node) bool {
+	if mapping == nil || mapping.Kind != yaml.MappingNode {
+		return false
+	}
+	for i := 0; i+1 < len(mapping.Content); i += 2 {
+		key := mapping.Content[i]
+		if key.Kind == yaml.ScalarNode && key.Value == "<<" {
+			return true
+		}
+	}
+	return false
+}
+
+func yamlSubtreeHasYAMLReferences(node *yaml.Node) bool {
+	if node == nil {
+		return false
+	}
+	if node.Anchor != "" || node.Kind == yaml.AliasNode {
+		return true
+	}
+	for _, child := range node.Content {
+		if yamlSubtreeHasYAMLReferences(child) {
+			return true
+		}
+	}
+	return false
+}
+
+func collectYAMLNodes(node *yaml.Node, nodes map[*yaml.Node]struct{}) {
+	if node == nil {
+		return
+	}
+	nodes[node] = struct{}{}
+	for _, child := range node.Content {
+		collectYAMLNodes(child, nodes)
+	}
+}
+
+func yamlHasAliasTo(node *yaml.Node, targets map[*yaml.Node]struct{}) bool {
+	if node == nil {
+		return false
+	}
+	if node.Kind == yaml.AliasNode {
+		if _, ok := targets[node.Alias]; ok {
+			return true
+		}
+	}
+	for _, child := range node.Content {
+		if yamlHasAliasTo(child, targets) {
+			return true
+		}
+	}
+	return false
 }
 
 func yamlMappingValue(mapping *yaml.Node, name string) (*yaml.Node, bool) {
@@ -244,7 +354,7 @@ func yamlMappingIndices(mapping *yaml.Node, name string) []int {
 	var indices []int
 	for i := 0; i+1 < len(mapping.Content); i += 2 {
 		key := mapping.Content[i]
-		if key.Kind == yaml.ScalarNode && strings.EqualFold(key.Value, name) {
+		if key.Kind == yaml.ScalarNode && key.Value == name {
 			indices = append(indices, i)
 		}
 	}

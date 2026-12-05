@@ -797,7 +797,9 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 			if ticketVerification.Verified && !ticketVerification.TFA && previousRouteTicket != nil {
 				// Retire only the exact ticket observed before this login. A
 				// concurrent renewal may have replaced the cache slot since then.
-				ticketCache.Reject(previousRouteTicket.Ticket)
+				if err := ticketCache.RejectContext(cmd.Context(), previousRouteTicket.Ticket); err != nil {
+					fmt.Fprintf(stderrWriter(), "[pc] warning: could not retire the previous cached ticket: %v\n", err)
+				}
 			}
 			if ticketVerification.TFA {
 				if ticketCached {

@@ -38,8 +38,8 @@ type ContextTicketCache interface {
 	SaveContext(context.Context, CachedTicket) error
 }
 
-// TicketCacheLockError reports that ticket persistence could not acquire the
-// bounded mutation lock. Callers can distinguish this from an unavailable
+// TicketCacheLockError reports that a ticket-cache mutation could not acquire
+// the bounded mutation lock. Callers can distinguish this from an unavailable
 // keyring backend, whose failed write remains best-effort.
 type TicketCacheLockError struct{ err error }
 
@@ -68,6 +68,13 @@ func IsTicketCacheLockError(err error) bool {
 // marker keeps rejection from overwriting a replacement in the ticket slot.
 type TicketRejector interface {
 	Reject(ticket string)
+}
+
+// ContextTicketRejector can report a bounded/canceled persistence failure
+// while retiring an exact cached ticket. Reject remains on TicketRejector for
+// compatibility with best-effort callers.
+type ContextTicketRejector interface {
+	RejectContext(context.Context, string) error
 }
 
 // CachedTicket is a persisted ticket. Ticket is the raw ticket string (used as
@@ -455,7 +462,13 @@ func (k *KeyringTicketCache) delete(
 // rejection into the slot itself could replace a newer ticket between Get and
 // Set.
 func (k *KeyringTicketCache) Reject(ticket string) {
-	k.reject(ticket, keyring.Get, keyring.Set, keyring.Delete)
+	_ = k.RejectContext(context.Background(), ticket)
+}
+
+// RejectContext records a marker for the exact ticket, returning a lock
+// acquisition failure so callers can warn without failing their main operation.
+func (k *KeyringTicketCache) RejectContext(ctx context.Context, ticket string) error {
+	return k.rejectContext(ctx, ticket, keyring.Get, keyring.Set, keyring.Delete)
 }
 
 func (k *KeyringTicketCache) reject(
@@ -464,42 +477,53 @@ func (k *KeyringTicketCache) reject(
 	set func(string, string, string) error,
 	delete func(string, string) error,
 ) {
+	_ = k.rejectContext(context.Background(), ticket, get, set, delete)
+}
+
+func (k *KeyringTicketCache) rejectContext(
+	ctx context.Context,
+	ticket string,
+	get func(string, string) (string, error),
+	set func(string, string, string) error,
+	delete func(string, string) error,
+) error {
 	if k == nil || ticket == "" {
-		return
+		return nil
 	}
-	unlock, crossProcessSafe, err := lockTicketCacheSlotMutation(context.Background())
+	unlock, crossProcessSafe, err := lockTicketCacheSlotMutation(ctx)
 	if err != nil {
-		return
+		return &TicketCacheLockError{err: fmt.Errorf("ticket cache rejection lock failed: %w", err)}
 	}
 	defer unlock()
 
 	cached, ok := k.read(get)
 	if !ok || cached.Ticket != ticket {
-		return
+		return nil
 	}
 	account := k.rejectionAccount(ticket)
 	if err := set(ticketRejectionService, account, "rejected"); err != nil {
-		return
+		return nil
 	}
 	value, err := get(k.Service, k.Key)
 	if errors.Is(err, keyring.ErrNotFound) || (err == nil && value == "") {
 		if crossProcessSafe {
 			_ = delete(ticketRejectionService, account)
 		}
-		return
+		return nil
 	}
 	if err != nil {
 		// A transient read failure cannot prove that the slot changed. Keep the
 		// exact-ticket marker; it cannot reject a different replacement ticket.
-		return
+		return nil
 	}
 	var current CachedTicket
 	if json.Unmarshal([]byte(value), &current) != nil {
-		return
+		return nil
 	}
 	if crossProcessSafe && current.Ticket != ticket {
 		_ = delete(ticketRejectionService, account)
 	}
+	return nil
 }
 
 func (k *KeyringTicketCache) rejectionAccount(ticket string) string {

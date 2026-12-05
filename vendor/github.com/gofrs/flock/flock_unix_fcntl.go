@@ -64,9 +64,10 @@ type inodeKey struct {
 
 // https://github.com/golang/go/blob/09aeb6e33ab426eff4676a3baf694d5a3019e9fc/src/cmd/go/internal/lockedfile/internal/filelock/filelock_fcntl.go#L37-L40
 type inodeLock struct {
-	owner   *Flock
-	pending *Flock
-	queue   []queuedLock
+	owner         *Flock
+	pending       *Flock
+	queue         []queuedLock
+	deferredClose []*os.File
 }
 
 type queuedLock struct {
@@ -79,6 +80,8 @@ type cmdType int
 const (
 	tryLock  cmdType = unix.F_SETLK
 	waitLock cmdType = unix.F_SETLKW
+	// Bound false-positive deadlock retries so persistent EDEADLK is returned.
+	maxFcntlDeadlockRetries = 10
 )
 
 var (
@@ -226,7 +229,7 @@ func (f *Flock) lockMissingPath(cmd cmdType, lt lockType, blocking bool) (bool, 
 		return f.acquirePendingLock(identity, cmd, lt)
 	}
 	if f.fh != nil {
-		f.resetFh()
+		discardOrDeferFhLocked(f, identity)
 	}
 	mu.Unlock()
 	return f.doLock(cmd, lt, blocking)
@@ -258,10 +261,40 @@ func (f *Flock) openAndVerify(identity inodeKey) error {
 		return err
 	}
 	if openedIdentity != identity {
-		f.resetFh()
+		mu.Lock()
+		discardOrDeferFhLocked(f, openedIdentity)
+		mu.Unlock()
 		return &fs.PathError{Op: "open", Path: f.Path(), Err: errors.New("inode for file changed while opening lock")}
 	}
 	return nil
+}
+
+// discardOrDeferFhLocked closes a failed descriptor unless its inode is
+// protected by a local owner/pending acquisition. Closing any descriptor for
+// an fcntl-locked inode can release the process's record lock, so defer that
+// close until the protecting instance has unlocked and before waiters wake.
+// The caller holds mu.
+func discardOrDeferFhLocked(f *Flock, identity inodeKey) {
+	if f == nil || f.fh == nil {
+		return
+	}
+	l := locks[identity]
+	if l.owner != nil || l.pending != nil || len(l.queue) > 0 {
+		l.deferredClose = append(l.deferredClose, f.fh)
+		locks[identity] = l
+		f.fh = nil
+		return
+	}
+	f.resetFh()
+}
+
+// closeDeferredFhLocked releases descriptors retained for failed probes after
+// the inode's owner has released its kernel lock. The caller holds mu.
+func closeDeferredFhLocked(l *inodeLock) {
+	for _, fh := range l.deferredClose {
+		_ = fh.Close()
+	}
+	l.deferredClose = nil
 }
 
 func (f *Flock) setKernelLock(identity inodeKey, cmd cmdType, lt lockType) (bool, error) {
@@ -324,6 +357,7 @@ func (f *Flock) finishPendingLock(identity inodeKey, acquired bool) {
 		locks[identity] = l
 		close(next.ready)
 	} else if l.owner == nil {
+		closeDeferredFhLocked(&l)
 		delete(locks, identity)
 	} else {
 		locks[identity] = l
@@ -335,9 +369,12 @@ func setKernelLockWithDeadlockRetry(fd uintptr, cmd cmdType, lt lockType) error 
 	// AIX/Solaris may return a process-granularity false-positive EDEADLK.
 	nextSleep := time.Millisecond
 	const maxSleep = 500 * time.Millisecond
-	for {
+	for attempt := 0; ; attempt++ {
 		err := fcntlSetLock(fd, cmd, lt)
 		if !errors.Is(err, unix.EDEADLK) {
+			return err
+		}
+		if attempt+1 >= maxFcntlDeadlockRetries {
 			return err
 		}
 		time.Sleep(nextSleep)
@@ -394,6 +431,7 @@ func (f *Flock) doUnlock() (err error) {
 		mu.Unlock()
 		return nil
 	}
+	closeDeferredFhLocked(&l)
 	l.owner = nil
 	delete(inodes, f)
 	if len(l.queue) > 0 {

@@ -245,6 +245,19 @@ func TestKeyringTicketCacheRejectsOnlyTheExactTicket(t *testing.T) {
 	}
 }
 
+func TestKeyringTicketCacheRejectContextReportsLockContention(t *testing.T) {
+	cache := NewKeyringTicketCache("svc", "pve", "https://h", "u@pam", "route")
+	ticketCacheSlotMutationMu.Lock()
+	defer ticketCacheSlotMutationMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	err := cache.RejectContext(ctx, "T1")
+	if !IsTicketCacheLockError(err) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("RejectContext error = %v, want observable bounded lock failure", err)
+	}
+}
+
 func TestKeyringTicketCacheRejectDoesNotMarkAReplacement(t *testing.T) {
 	useTicketCacheTestLockDir(t)
 	keyring.MockInit()

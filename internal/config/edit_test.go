@@ -496,6 +496,201 @@ func TestSetValuePreservesMixedKeyProfilesMapping(t *testing.T) {
 	}
 }
 
+func TestUpdateProfileHeadersUsesExactYAMLSchemaFieldNames(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	contents := `profiles:
+  home:
+    provider: pve
+    server: https://pve.example:8006
+    Headers:
+      X-Unknown: ignored-by-config-loader
+`
+	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := UpdateProfileHeaders(path, "home", Headers{"X-Route": "gateway"}, "https://pve.example:8006"); err != nil {
+		t.Fatalf("UpdateProfileHeaders: %v", err)
+	}
+	f, err := Load(path)
+	if err != nil {
+		t.Fatalf("config.Load after header edit: %v", err)
+	}
+	if got := f.Profiles["home"].Headers["X-Route"]; got != "gateway" {
+		t.Errorf("loaded lowercase headers = %#v, want X-Route=gateway", f.Profiles["home"].Headers)
+	}
+	updated, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(updated), "    Headers:\n") || !strings.Contains(string(updated), "    headers:\n") {
+		t.Errorf("edit did not preserve unknown Headers and add schema field headers:\n%s", updated)
+	}
+}
+
+func TestUpdateProfileHeadersRefusesSharedAnchorsAndMerges(t *testing.T) {
+	cases := []struct {
+		name     string
+		contents string
+		set      bool
+		remove   bool
+	}{
+		{
+			name: "shared anchored headers",
+			contents: `profiles:
+  home:
+    provider: pve
+    server: https://home.example:8006
+    headers: &shared
+      X-Route: original
+  other:
+    provider: pve
+    server: https://other.example:8006
+    headers: *shared
+`,
+			set:    true,
+			remove: true,
+		},
+		{
+			name: "shared anchored headers_server",
+			contents: `profiles:
+  home:
+    provider: pve
+    server: https://home.example:8006
+    headers_server: &srv https://home.example:8006
+  other:
+    provider: pve
+    server: https://home.example:8006
+    headers_server: *srv
+`,
+			set:    true,
+			remove: true,
+		},
+		{
+			name: "profile-level merge",
+			contents: `defaults: &defaults
+  headers:
+    X-Route: inherited
+profiles:
+  home:
+    <<: *defaults
+    provider: pve
+    server: https://home.example:8006
+`,
+			set:    true,
+			remove: true,
+		},
+		{
+			name: "headers-level merge",
+			contents: `shared: &shared
+  X-Route: inherited
+profiles:
+  home:
+    provider: pve
+    server: https://home.example:8006
+    headers:
+      <<: *shared
+      X-Local: local
+`,
+			set: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(path, []byte(tc.contents), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var setErr error
+			if tc.set {
+				setErr = UpdateProfileHeaders(path, "home", Headers{"X-Route": "changed"}, "https://home.example:8006")
+			} else {
+				setErr = UpdateProfileHeaders(path, "home", nil, "")
+			}
+			if setErr == nil || !strings.Contains(setErr.Error(), "edit the config file directly") {
+				t.Fatalf("header edit error = %v, want actionable anchor/merge refusal", setErr)
+			}
+			if tc.remove {
+				removeErr := UpdateProfileHeaders(path, "home", nil, "")
+				if removeErr == nil || !strings.Contains(removeErr.Error(), "edit the config file directly") {
+					t.Fatalf("removing headers in %s error = %v, want actionable refusal", tc.name, removeErr)
+				}
+			}
+			after, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(after) != string(before) {
+				t.Errorf("refused edit changed config:\nbefore:\n%s\nafter:\n%s", before, after)
+			}
+			f, err := Load(path)
+			if err != nil {
+				t.Fatalf("config.Load after refused edit: %v", err)
+			}
+			if tc.name == "shared anchored headers" {
+				for _, name := range []string{"home", "other"} {
+					if got := f.Profiles[name].Headers["X-Route"]; got != "original" {
+						t.Errorf("profile %q header after refused edit = %q, want original", name, got)
+					}
+				}
+			}
+			if tc.name == "shared anchored headers_server" {
+				for _, name := range []string{"home", "other"} {
+					if got := f.Profiles[name].HeadersServer; got != "https://home.example:8006" {
+						t.Errorf("profile %q headers_server after refused edit = %q, want original", name, got)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestUpdateProfileHeadersOrdinaryEditsAndLastRemoval(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	contents := `profiles:
+  home:
+    provider: pve
+    server: https://home.example:8006
+    headers:
+      X-Route: original # retain this comment on set
+`
+	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := UpdateProfileHeaders(path, "home", Headers{"X-Route": "changed", "X-Extra": "yes"}, "https://home.example:8006"); err != nil {
+		t.Fatalf("ordinary header set: %v", err)
+	}
+	updated, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(updated), "# retain this comment on set") {
+		t.Errorf("ordinary edit lost the existing comment:\n%s", updated)
+	}
+	if err := UpdateProfileHeaders(path, "home", nil, ""); err != nil {
+		t.Fatalf("remove last ordinary header: %v", err)
+	}
+	updated, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(updated), "headers:") || strings.Contains(string(updated), "X-Route:") || strings.Contains(string(updated), "X-Extra:") {
+		t.Errorf("removing the last ordinary header did not delete the field:\n%s", updated)
+	}
+	f, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := f.Profiles["home"].Headers; len(got) != 0 {
+		t.Errorf("headers after removing the last entry = %#v, want empty", got)
+	}
+}
+
 func writeProfileWithHeaders(t *testing.T, path, server, provider string) {
 	t.Helper()
 	if err := Save(path, &File{Profiles: map[string]Profile{

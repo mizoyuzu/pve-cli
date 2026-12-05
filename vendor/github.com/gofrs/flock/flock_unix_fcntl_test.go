@@ -3,12 +3,17 @@
 package flock
 
 import (
+	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestInodeKeyIncludesDevice(t *testing.T) {
@@ -96,6 +101,122 @@ func TestFcntlModeBookkeepingAndFailedUpgrade(t *testing.T) {
 	}
 }
 
+const fcntlMismatchedDescriptorProbePathEnv = "GOFRS_FLOCK_TEST_MISMATCHED_DESCRIPTOR_PATH"
+
+func TestMismatchedDescriptorDoesNotCloseAnotherLocalOwnersLock(t *testing.T) {
+	if path := os.Getenv(fcntlMismatchedDescriptorProbePathEnv); path != "" {
+		probe := New(path)
+		locked, err := probe.TryLock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if locked {
+			_ = probe.Unlock()
+			t.Fatal("subprocess acquired a lock protected by another local instance")
+		}
+		return
+	}
+
+	dir := t.TempDir()
+	protectedPath := filepath.Join(dir, "protected")
+	expectedPath := filepath.Join(dir, "expected")
+	for _, path := range []string{protectedPath, expectedPath} {
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	owner := New(protectedPath)
+	if err := owner.Lock(); err != nil {
+		t.Fatal(err)
+	}
+	defer owner.Unlock()
+
+	info, err := os.Stat(expectedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectedIdentity, err := inodeKeyFromFileInfo(info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opened, err := os.OpenFile(protectedPath, os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe := New(expectedPath)
+	probe.fh = opened
+	if err := probe.openAndVerify(expectedIdentity); err == nil {
+		t.Fatal("mismatched descriptor unexpectedly passed identity verification")
+	}
+	if probe.fh != nil {
+		t.Fatal("mismatched descriptor remained on the probing instance")
+	}
+	protectedInfo, err := os.Stat(protectedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	protectedIdentity, err := inodeKeyFromFileInfo(protectedInfo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	protected := locks[protectedIdentity]
+	deferred := len(protected.deferredClose)
+	mu.Unlock()
+	if protected.owner != owner || deferred != 1 {
+		t.Fatalf("mismatched descriptor cleanup: owner=%p deferred=%d, want owner=%p and one deferred close", protected.owner, deferred, owner)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestMismatchedDescriptorDoesNotCloseAnotherLocalOwnersLock$")
+	cmd.Env = append(os.Environ(), fcntlMismatchedDescriptorProbePathEnv+"="+protectedPath)
+	if err := cmd.Run(); err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			t.Fatalf("mismatched-descriptor lock probe timed out: %v", err)
+		}
+		t.Fatalf("mismatched-descriptor lock probe: %v", err)
+	}
+	if err := owner.Unlock(); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	_, remains := locks[protectedIdentity]
+	mu.Unlock()
+	if remains {
+		t.Fatal("owner unlock left its deferred descriptor state registered")
+	}
+}
+
+func TestPersistentFcntlEDEADLKIsBoundedAndPreservesSharedMode(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "lock")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f := New(path)
+	if err := f.RLock(); err != nil {
+		t.Fatal(err)
+	}
+	defer f.Unlock()
+
+	original := fcntlSetLock
+	calls := 0
+	fcntlSetLock = func(uintptr, cmdType, lockType) error {
+		calls++
+		return unix.EDEADLK
+	}
+	defer func() { fcntlSetLock = original }()
+	if err := f.Lock(); !errors.Is(err, unix.EDEADLK) {
+		t.Fatalf("blocking upgrade error = %v, want persistent EDEADLK", err)
+	}
+	if calls != maxFcntlDeadlockRetries {
+		t.Errorf("EDEADLK attempts = %d, want bounded %d", calls, maxFcntlDeadlockRetries)
+	}
+	if !f.RLocked() || f.Locked() {
+		t.Errorf("failed EDEADLK upgrade changed shared state: locked=%t rlocked=%t", f.Locked(), f.RLocked())
+	}
+}
+
 func TestFailedTryLockProbeDoesNotBecomeOwnerOrReleaseProcessLock(t *testing.T) {
 	if path := os.Getenv(fcntlTryLockProbePathEnv); path != "" {
 		probe := New(path)
@@ -118,6 +239,7 @@ func TestFailedTryLockProbeDoesNotBecomeOwnerOrReleaseProcessLock(t *testing.T) 
 	if err := owner.Lock(); err != nil {
 		t.Fatal(err)
 	}
+	defer owner.Unlock()
 	probe := New(path)
 	if locked, err := probe.TryLock(); err != nil || locked {
 		t.Fatalf("same-process probe = locked %t, err %v; want contention", locked, err)
@@ -130,18 +252,15 @@ func TestFailedTryLockProbeDoesNotBecomeOwnerOrReleaseProcessLock(t *testing.T) 
 		t.Fatalf("failed probe state: registered=%t owner-is-original=%t descriptor-open=%t", registered, actualOwner == owner, probe.fh != nil)
 	}
 
-	cmd := exec.Command(os.Args[0], "-test.run=^TestFailedTryLockProbeDoesNotBecomeOwnerOrReleaseProcessLock$")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestFailedTryLockProbeDoesNotBecomeOwnerOrReleaseProcessLock$")
 	cmd.Env = append(os.Environ(), fcntlTryLockProbePathEnv+"="+path)
-	ctxDone := make(chan error, 1)
-	go func() { ctxDone <- cmd.Run() }()
-	select {
-	case err := <-ctxDone:
-		if err != nil {
-			t.Fatalf("external process lock probe: %v", err)
+	if err := cmd.Run(); err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			t.Fatalf("external process lock probe timed out: %v", err)
 		}
-	case <-time.After(5 * time.Second):
-		_ = owner.Unlock()
-		t.Fatal("external process lock probe timed out")
+		t.Fatalf("external process lock probe: %v", err)
 	}
 	if err := owner.Unlock(); err != nil {
 		t.Fatal(err)
@@ -154,6 +273,7 @@ const (
 	fcntlLockHolderPathEnv    = "GOFRS_FLOCK_TEST_HOLDER_PATH"
 	fcntlLockHolderReadyEnv   = "GOFRS_FLOCK_TEST_HOLDER_READY"
 	fcntlLockHolderReleaseEnv = "GOFRS_FLOCK_TEST_HOLDER_RELEASE"
+	fcntlQueuedWaiterTestEnv  = "GOFRS_FLOCK_TEST_QUEUED_WAITER"
 )
 
 func TestFailedTryLockProbeDoesNotBecomeOwnerAfterKernelContention(t *testing.T) {
@@ -182,31 +302,38 @@ func TestFailedTryLockProbeDoesNotBecomeOwnerAfterKernelContention(t *testing.T)
 	path := filepath.Join(dir, "lock")
 	readyPath := filepath.Join(dir, "ready")
 	releasePath := filepath.Join(dir, "release")
-	cmd := exec.Command(os.Args[0], "-test.run=^TestFailedTryLockProbeDoesNotBecomeOwnerAfterKernelContention$")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestFailedTryLockProbeDoesNotBecomeOwnerAfterKernelContention$")
 	cmd.Env = append(os.Environ(),
 		fcntlLockHolderPathEnv+"="+path,
 		fcntlLockHolderReadyEnv+"="+readyPath,
 		fcntlLockHolderReleaseEnv+"="+releasePath,
 	)
-	childDone := make(chan struct{})
-	var childErr error
+	childDone := make(chan error, 1)
 	if err := cmd.Start(); err != nil {
+		cancel()
 		t.Fatal(err)
 	}
-	go func() {
-		childErr = cmd.Wait()
-		close(childDone)
-	}()
+	go func() { childDone <- cmd.Wait() }()
 	releaseHolder := func() { _ = os.WriteFile(releasePath, nil, 0o600) }
+	var childErr error
+	joined := false
+	joinChild := func() error {
+		if !joined {
+			childErr = <-childDone
+			joined = true
+		}
+		return childErr
+	}
 	defer func() {
 		releaseHolder()
-		select {
-		case <-childDone:
-			if childErr != nil {
-				t.Errorf("external lock holder: %v", childErr)
+		if err := joinChild(); err != nil {
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				t.Errorf("external lock holder timed out: %v", err)
+			} else {
+				t.Errorf("external lock holder: %v", err)
 			}
-		case <-time.After(5 * time.Second):
-			t.Error("external lock holder did not exit")
 		}
 	}()
 
@@ -216,12 +343,13 @@ func TestFailedTryLockProbeDoesNotBecomeOwnerAfterKernelContention(t *testing.T)
 			break
 		}
 		select {
-		case <-childDone:
+		case err := <-childDone:
+			childErr, joined = err, true
 			t.Fatalf("external lock holder exited before acquiring the lock: %v", childErr)
 		default:
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("external lock holder did not become ready")
+			t.Fatalf("external lock holder did not become ready before its deadline")
 		}
 		time.Sleep(time.Millisecond)
 	}
@@ -246,13 +374,26 @@ func TestFailedTryLockProbeDoesNotBecomeOwnerAfterKernelContention(t *testing.T)
 		t.Fatalf("failed kernel probe left state: registered=%t lock-entry=%t descriptor-open=%t", registered, hasLockEntry, probe.fh != nil)
 	}
 	releaseHolder()
-	<-childDone
-	if childErr != nil {
+	if err := joinChild(); err != nil {
 		t.Fatalf("external lock holder: %v", childErr)
 	}
 }
 
 func TestQueuedFcntlWaiterAcquiresAfterOldOwnerDescriptorCloses(t *testing.T) {
+	if os.Getenv(fcntlQueuedWaiterTestEnv) == "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestQueuedFcntlWaiterAcquiresAfterOldOwnerDescriptorCloses$")
+		cmd.Env = append(os.Environ(), fcntlQueuedWaiterTestEnv+"=1")
+		if output, err := cmd.CombinedOutput(); err != nil {
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				t.Fatalf("queued waiter subprocess timed out: %v\n%s", err, output)
+			}
+			t.Fatalf("queued waiter subprocess: %v\n%s", err, output)
+		}
+		return
+	}
+
 	path := filepath.Join(t.TempDir(), "lock")
 	if err := os.WriteFile(path, nil, 0o600); err != nil {
 		t.Fatal(err)
@@ -264,15 +405,26 @@ func TestQueuedFcntlWaiterAcquiresAfterOldOwnerDescriptorCloses(t *testing.T) {
 	queued := make(chan error, 1)
 	ownerDescriptorClosedBeforeWaiter := make(chan bool, 1)
 	original := fcntlSetLock
-	ownerFD := owner.fh.Fd()
+	var observed sync.Once
 	fcntlSetLock = func(fd uintptr, cmd cmdType, lt lockType) error {
-		if fd != ownerFD && cmd == waitLock && lt == writeLock {
-			ownerDescriptorClosedBeforeWaiter <- owner.fh == nil
+		if cmd == waitLock && lt == writeLock {
+			observed.Do(func() { ownerDescriptorClosedBeforeWaiter <- owner.fh == nil })
 		}
 		return original(fd, cmd, lt)
 	}
-	defer func() { fcntlSetLock = original }()
 	go func() { queued <- waiter.Lock() }()
+	workerJoined := false
+	defer func() {
+		if owner.Locked() || owner.RLocked() {
+			_ = owner.Unlock()
+		}
+		if workerJoined {
+			if waiter.Locked() || waiter.RLocked() {
+				_ = waiter.Unlock()
+			}
+			fcntlSetLock = original
+		}
+	}()
 
 	deadline := time.Now().Add(5 * time.Second)
 	for {
@@ -285,7 +437,13 @@ func TestQueuedFcntlWaiterAcquiresAfterOldOwnerDescriptorCloses(t *testing.T) {
 		}
 		if time.Now().After(deadline) {
 			_ = owner.Unlock()
-			t.Fatal("second lock request did not enter the local wait queue")
+			select {
+			case err := <-queued:
+				workerJoined = true
+				t.Fatalf("second lock request did not enter the local wait queue (worker returned %v)", err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("second lock request did not enter the local wait queue; isolated worker failed to exit")
+			}
 		}
 		time.Sleep(time.Millisecond)
 	}
@@ -294,6 +452,7 @@ func TestQueuedFcntlWaiterAcquiresAfterOldOwnerDescriptorCloses(t *testing.T) {
 	}
 	select {
 	case err := <-queued:
+		workerJoined = true
 		if err != nil {
 			t.Fatalf("queued waiter: %v", err)
 		}

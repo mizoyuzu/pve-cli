@@ -157,6 +157,12 @@ different endpoint, `set` refuses to add to them; remove the old headers with
 `pc config header remove` or pass `--rebind` to discard them and bind only the
 new header to the profile's current normalized endpoint.
 
+Header edits preserve comments and unrelated YAML fields, but conservatively
+refuse when the config root, profiles mapping, selected profile, or the fields
+it edits (`headers`, `headers_server`) use YAML anchors, aliases, or merge keys.
+Edit those configurations directly so shared or inherited values are not
+changed unexpectedly.
+
 > **Security:** values saved with `pc config header set` are stored in the
 > config file in plaintext. The app-managed config file is written with mode
 > `0600`; prefer `PVE_CLI_HEADERS` for secret header values.
@@ -390,7 +396,11 @@ default-port and host normalization, while path case and encoded separators stay
 distinct. A ticket older than 1 h is renewed by passing it as the password,
 which keeps the TFA state and does not
 ask for a code; a long-running command renews its in-memory ticket the same
-way and updates the cache; if renewal hits a server error, the still-valid
+way and attempts to update the cache. Renewal persistence is best-effort for
+ordinary authenticated requests: if the bounded cache lock is unavailable, the
+renewed in-memory ticket is still sent with the request. The initial TFA
+password login remains fail-closed when its ticket cannot be persisted after a
+one-time code is consumed. If renewal hits a server error, the still-valid
 ticket stays in use. If the server rejects a cached ticket on first use (e.g.
 its auth key changed), the provider writes a persistent rejection marker for
 that exact ticket and retries with a password login. The marker's account is a
@@ -402,7 +412,9 @@ independent of `XDG_CACHE_HOME`, so processes sharing the OS keyring also share
 coordination. It never clears the marker for the ticket currently being
 published, so a concurrent rejection of that ticket remains effective. Lock
 contention is retried only up to the bounded wait; timeout/cancellation skips
-the mutation, and ticket-save lock failures are reported to the caller. If the
+the mutation, and initial TFA ticket-save lock failures are reported to the
+caller. A plain-password login still succeeds if retiring its previous cached
+ticket cannot acquire that lock; it emits a warning instead. If the
 lock namespace itself is unavailable, best-effort saves and exact-ticket
 rejections may continue without marker cleanup, while slot deletion is skipped;
 any stale marker is scoped to its exact ticket and does not affect a different
