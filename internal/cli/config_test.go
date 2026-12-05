@@ -968,6 +968,130 @@ func TestConfigHeaderEditsSerializeWithLoginCommit(t *testing.T) {
 	}
 }
 
+func TestConfigHeaderEditsPreserveUnrelatedYAMLAndNoOpRemove(t *testing.T) {
+	path := withTempConfig(t)
+	t.Setenv("PVE_CLI_PROFILE", "")
+	t.Setenv("PVE_CLI_CONTEXT", "")
+	const original = `# file-level comment
+current_context: home
+future_root_option: keep-root
+contexts:
+  home:
+    profile: home
+profiles:
+  home:
+    provider: pve
+    server: https://pve.example:8006
+    # comment beside a future field
+    future_profile_option: keep-profile
+    headers:
+      X-Keep: retained # comment on existing header
+    headers_server: https://pve.example:8006
+  unrelated:
+    provider: pve
+    server: https://other.example:8006
+    future_profile_option: keep-other
+`
+	if err := os.WriteFile(path, []byte(original), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runCLI(t, "config", "header", "set", "X-Added: added"); err != nil {
+		t.Fatalf("set header: %v", err)
+	}
+	updated, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"# file-level comment", "future_root_option: keep-root", "# comment beside a future field",
+		"future_profile_option: keep-profile", "X-Keep: retained # comment on existing header",
+		"X-Added: added", "future_profile_option: keep-other",
+	} {
+		if !strings.Contains(string(updated), want) {
+			t.Errorf("header set discarded YAML content %q:\n%s", want, updated)
+		}
+	}
+
+	if _, err := runCLI(t, "config", "header", "remove", "X-Added"); err != nil {
+		t.Fatalf("remove header: %v", err)
+	}
+	beforeNoop, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runCLI(t, "config", "header", "remove", "X-Not-Present"); err != nil {
+		t.Fatalf("idempotent remove: %v", err)
+	}
+	afterNoop, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(beforeNoop, afterNoop) {
+		t.Errorf("no-op remove rewrote the config:\nbefore:\n%s\nafter:\n%s", beforeNoop, afterNoop)
+	}
+	if strings.Contains(string(afterNoop), "X-Added:") || !strings.Contains(string(afterNoop), "X-Keep: retained") {
+		t.Errorf("remove did not update only the selected header field:\n%s", afterNoop)
+	}
+}
+
+func TestConfigHeaderSetRejectsQueryAndFragmentDelimiters(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		server    string
+		sensitive []string
+	}{
+		{
+			name:      "query",
+			server:    "https://private-user:private-pass@pve.example:8006/api?token=private-query",
+			sensitive: []string{"private-user", "private-pass", "private-query"},
+		},
+		{name: "fragment", server: "https://pve.example:8006/api#"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := withTempConfig(t)
+			t.Setenv("PVE_CLI_PROFILE", "")
+			t.Setenv("PVE_CLI_CONTEXT", "")
+			if err := config.Save(path, &config.File{
+				CurrentContext: "home",
+				Contexts:       map[string]config.Context{"home": {Profile: "home"}},
+				Profiles:       map[string]config.Profile{"home": {Provider: "pve", Server: tc.server}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := runCLI(t, "config", "header", "set", "X-Route: gateway"); err == nil || !strings.Contains(err.Error(), "server URL must not include a query or fragment") {
+				t.Fatalf("set error = %v, want rejected query/fragment URL", err)
+			} else {
+				for _, sensitive := range tc.sensitive {
+					if strings.Contains(err.Error(), sensitive) {
+						t.Errorf("URL validation error exposed %q: %v", sensitive, err)
+					}
+				}
+			}
+			f, err := config.Load(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(f.Profiles["home"].Headers) != 0 {
+				t.Errorf("invalid URL saved headers: %#v", f.Profiles["home"].Headers)
+			}
+		})
+	}
+
+	path := withTempConfig(t)
+	t.Setenv("PVE_CLI_PROFILE", "")
+	t.Setenv("PVE_CLI_CONTEXT", "")
+	if err := config.Save(path, &config.File{
+		CurrentContext: "home",
+		Contexts:       map[string]config.Context{"home": {Profile: "home"}},
+		Profiles:       map[string]config.Profile{"home": {Provider: "pve", Server: "https://pve.example:8006/gateway%3Ftenant"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runCLI(t, "config", "header", "set", "X-Route: gateway"); err != nil {
+		t.Fatalf("escaped question mark in URL path should be allowed: %v", err)
+	}
+}
+
 func TestConfigHeaderSetRejectsMismatchedBinding(t *testing.T) {
 	path := withTempConfig(t)
 	t.Setenv("PVE_CLI_PROFILE", "")
@@ -1079,7 +1203,7 @@ func TestConfigHeaderSetRejectsUnnormalizableEndpoint(t *testing.T) {
 			path := withTempConfig(t)
 			t.Setenv("PVE_CLI_PROFILE", "")
 			t.Setenv("PVE_CLI_CONTEXT", "")
-			const server = "https://private-user:private-pass@bücher.example:8006/path?token=private-token"
+			const server = "https://private-user:private-pass@bücher.example:8006/path"
 			const oldBinding = "https://old-gateway.example:8006"
 			if err := config.Save(path, &config.File{
 				CurrentContext: "home",
@@ -1096,7 +1220,7 @@ func TestConfigHeaderSetRejectsUnnormalizableEndpoint(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), "ASCII hostname") || !strings.Contains(err.Error(), "IDNA/Punycode") {
 				t.Fatalf("set error = %v, want normalization guidance", err)
 			}
-			for _, sensitive := range []string{"private-user", "private-pass", "bücher.example", "private-token"} {
+			for _, sensitive := range []string{"private-user", "private-pass", "bücher.example"} {
 				if strings.Contains(err.Error(), sensitive) {
 					t.Errorf("normalization error exposed %q: %v", sensitive, err)
 				}

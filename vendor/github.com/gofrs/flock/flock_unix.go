@@ -74,7 +74,11 @@ func (f *Flock) lock(locked *bool, flag int) error {
 		}
 	}
 
-	*locked = true
+	if locked == &f.l {
+		f.l, f.r = true, false
+	} else {
+		f.r, f.l = true, false
+	}
 
 	return nil
 }
@@ -162,7 +166,11 @@ retry:
 	case errors.Is(err, unix.EWOULDBLOCK):
 		return false, nil
 	case err == nil:
-		*locked = true
+		if locked == &f.l {
+			f.l, f.r = true, false
+		} else {
+			f.r, f.l = true, false
+		}
 		return true, nil
 	}
 

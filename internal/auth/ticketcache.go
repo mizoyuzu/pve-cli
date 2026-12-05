@@ -1,13 +1,16 @@
 package auth
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
+	"os/user"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -26,6 +29,39 @@ type TicketCache interface {
 	Load() (CachedTicket, bool)
 	Save(CachedTicket)
 	Delete()
+}
+
+// ContextTicketCache can report a bounded/canceled persistence failure to the
+// request that just acquired or renewed a ticket. Save remains on TicketCache
+// for compatibility with simple in-memory implementations.
+type ContextTicketCache interface {
+	SaveContext(context.Context, CachedTicket) error
+}
+
+// TicketCacheLockError reports that ticket persistence could not acquire the
+// bounded mutation lock. Callers can distinguish this from an unavailable
+// keyring backend, whose failed write remains best-effort.
+type TicketCacheLockError struct{ err error }
+
+func (e *TicketCacheLockError) Error() string {
+	if e == nil || e.err == nil {
+		return "ticket cache mutation lock failed"
+	}
+	return e.err.Error()
+}
+
+func (e *TicketCacheLockError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.err
+}
+
+// IsTicketCacheLockError reports whether err is a bounded/canceled ticket
+// mutation-lock failure rather than a keyring backend write failure.
+func IsTicketCacheLockError(err error) bool {
+	var lockErr *TicketCacheLockError
+	return errors.As(err, &lockErr)
 }
 
 // TicketRejector records that one exact cached ticket was rejected. A separate
@@ -77,13 +113,17 @@ type KeyringTicketCache struct {
 const ticketRejectionService = "pve-cli-ticket-rejections-v1"
 
 const (
-	ticketCacheMutationLockName = "ticket-cache-mutations-v1.lock"
+	ticketCacheMutationLockName  = "ticket-cache-mutations-v1.lock"
+	ticketCacheMutationLockWait  = 2 * time.Second
+	ticketCacheMutationLockRetry = 10 * time.Millisecond
 )
 
 // Keyring has no compare-and-swap operation. Serialize slot mutations both in
-// this process and, when the optional cache directory is available, across
-// processes. If the file lock cannot be used, best-effort saves and rejections
-// still work but marker cleanup and destructive slot deletion are skipped.
+// this process and, when the stable per-user lock path is available, across
+// processes. Contended locks are bounded; they never cause an unlocked
+// mutation. If the lock namespace is genuinely unavailable, saves and exact
+// rejection markers may proceed best-effort, but destructive deletion and
+// marker cleanup are skipped.
 var ticketCacheSlotMutationMu sync.Mutex
 
 // ticketCacheLockDir is a seam for tests. One stable lock file serializes all
@@ -91,11 +131,16 @@ var ticketCacheSlotMutationMu sync.Mutex
 var ticketCacheLockDir = defaultTicketCacheLockDir
 
 func defaultTicketCacheLockDir() (string, error) {
-	dir, err := os.UserCacheDir()
+	current, err := user.Current()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(dir, "pve-cli", "ticket-cache-locks"), nil
+	if strings.TrimSpace(current.Uid) == "" || strings.TrimSpace(current.HomeDir) == "" {
+		return "", errors.New("stable OS user identity or home directory is unavailable")
+	}
+	// Do not derive coordination from UserCacheDir: XDG_CACHE_HOME can differ
+	// between processes that still share the same OS keyring.
+	return filepath.Join(current.HomeDir, ".pve-cli", "ticket-cache-locks"), nil
 }
 
 func ticketCacheMutationLockPath() (string, error) {
@@ -109,20 +154,49 @@ func ticketCacheMutationLockPath() (string, error) {
 	return filepath.Join(dir, ticketCacheMutationLockName), nil
 }
 
-func acquireTicketCacheSlotFileLock() (func(), bool) {
+type ticketCacheLockPathUnavailable struct{ err error }
+
+func (e *ticketCacheLockPathUnavailable) Error() string { return e.err.Error() }
+func (e *ticketCacheLockPathUnavailable) Unwrap() error { return e.err }
+
+func acquireTicketCacheSlotFileLock(ctx context.Context) (func(), error) {
 	path, err := ticketCacheMutationLockPath()
 	if err != nil {
-		return nil, false
+		return nil, &ticketCacheLockPathUnavailable{err: err}
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return nil, false
+		return nil, &ticketCacheLockPathUnavailable{err: err}
 	}
 	lock := flock.New(path)
-	if err := lock.Lock(); err != nil {
-		_ = lock.Unlock()
-		return nil, false
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		locked, err := lock.TryLock()
+		if err != nil {
+			_ = lock.Unlock()
+			var pathErr *os.PathError
+			if errors.As(err, &pathErr) && pathErr.Op == "open" {
+				return nil, &ticketCacheLockPathUnavailable{err: err}
+			}
+			return nil, err
+		}
+		if locked {
+			if err := ctx.Err(); err != nil {
+				_ = lock.Unlock()
+				return nil, err
+			}
+			return func() { _ = lock.Unlock() }, nil
+		}
+		timer := time.NewTimer(ticketCacheMutationLockRetry)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			_ = lock.Unlock()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
 	}
-	return func() { _ = lock.Unlock() }, true
 }
 
 func tryTicketCacheSlotFileLock() (func(), bool) {
@@ -142,15 +216,50 @@ func tryTicketCacheSlotFileLock() (func(), bool) {
 	return func() { _ = lock.Unlock() }, true
 }
 
-func lockTicketCacheSlotMutation() (func(), bool) {
-	ticketCacheSlotMutationMu.Lock()
-	unlockFile, crossProcessSafe := acquireTicketCacheSlotFileLock()
-	return func() {
-		if crossProcessSafe && unlockFile != nil {
-			unlockFile()
+func lockTicketCacheSlotMutation(parent context.Context) (func(), bool, error) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, ticketCacheMutationLockWait)
+	for {
+		if err := ctx.Err(); err != nil {
+			cancel()
+			return nil, false, err
 		}
+		if ticketCacheSlotMutationMu.TryLock() {
+			break
+		}
+		timer := time.NewTimer(ticketCacheMutationLockRetry)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			cancel()
+			return nil, false, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	unlockProcess := func() {
 		ticketCacheSlotMutationMu.Unlock()
-	}, crossProcessSafe
+		cancel()
+	}
+
+	unlockFile, err := acquireTicketCacheSlotFileLock(ctx)
+	if err != nil {
+		if ctx.Err() != nil {
+			unlockProcess()
+			return nil, false, ctx.Err()
+		}
+		var unavailable *ticketCacheLockPathUnavailable
+		if errors.As(err, &unavailable) {
+			return unlockProcess, false, nil
+		}
+		unlockProcess()
+		return nil, false, err
+	}
+	return func() {
+		unlockFile()
+		unlockProcess()
+	}, true, nil
 }
 
 // NewKeyringTicketCache returns the cache entry for user@server on provider
@@ -192,8 +301,10 @@ func NewKeyringTicketCache(service, provider, server, user string, route ...stri
 
 // Load reads the cached ticket, if any.
 func (k *KeyringTicketCache) Load() (CachedTicket, bool) {
-	ticketCacheSlotMutationMu.Lock()
-	defer ticketCacheSlotMutationMu.Unlock()
+	locked := ticketCacheSlotMutationMu.TryLock()
+	if locked {
+		defer ticketCacheSlotMutationMu.Unlock()
+	}
 
 	// Prefer a stable snapshot when the lock is immediately available. Never
 	// wait in Load: the bounded reread below is the fallback under contention.
@@ -248,25 +359,49 @@ func (k *KeyringTicketCache) read(get func(string, string) (string, error)) (Cac
 
 // Save writes the ticket; errors are ignored (best-effort cache).
 func (k *KeyringTicketCache) Save(c CachedTicket) {
-	k.save(c, keyring.Get, keyring.Set, keyring.Delete)
+	_ = k.SaveContext(context.Background(), c)
 }
 
+// SaveContext writes the ticket while holding the bounded shared mutation lock.
+// A timeout/cancellation is returned instead of silently mutating without the
+// lock. The only fallback is a genuinely unavailable lock namespace; in that
+// case the ticket write is attempted under the process lock and cleanup is
+// skipped.
+func (k *KeyringTicketCache) SaveContext(ctx context.Context, c CachedTicket) error {
+	return k.saveContext(ctx, c, keyring.Get, keyring.Set, keyring.Delete)
+}
+
+// save preserves the best-effort test/helper API used for injected keyring
+// operations; production callers that need failure reporting use SaveContext.
 func (k *KeyringTicketCache) save(
 	c CachedTicket,
 	get func(string, string) (string, error),
 	set func(string, string, string) error,
 	delete func(string, string) error,
 ) {
+	_ = k.saveContext(context.Background(), c, get, set, delete)
+}
+
+func (k *KeyringTicketCache) saveContext(
+	ctx context.Context,
+	c CachedTicket,
+	get func(string, string) (string, error),
+	set func(string, string, string) error,
+	delete func(string, string) error,
+) error {
 	b, err := json.Marshal(c)
 	if err != nil {
-		return
+		return fmt.Errorf("ticket cache persistence failed: %w", err)
 	}
-	unlock, crossProcessSafe := lockTicketCacheSlotMutation()
+	unlock, crossProcessSafe, err := lockTicketCacheSlotMutation(ctx)
+	if err != nil {
+		return &TicketCacheLockError{err: fmt.Errorf("ticket cache persistence failed waiting for the shared mutation lock: %w", err)}
+	}
 	defer unlock()
 
 	previous, hadPrevious := k.read(get)
 	if err := set(k.Service, k.Key, string(b)); err != nil {
-		return
+		return fmt.Errorf("ticket cache persistence failed: %w", err)
 	}
 	current, stillCurrent := k.read(get)
 	if crossProcessSafe && stillCurrent && current.Ticket == c.Ticket && hadPrevious && previous.Ticket != "" && previous.Ticket != c.Ticket {
@@ -276,6 +411,7 @@ func (k *KeyringTicketCache) save(
 		// marker for a replacement already published by another writer.
 		_ = delete(ticketRejectionService, k.rejectionAccount(previous.Ticket))
 	}
+	return nil
 }
 
 // Delete removes the cached ticket when the mutation lock is available; errors
@@ -288,7 +424,10 @@ func (k *KeyringTicketCache) delete(
 	get func(string, string) (string, error),
 	delete func(string, string) error,
 ) {
-	unlock, crossProcessSafe := lockTicketCacheSlotMutation()
+	unlock, crossProcessSafe, err := lockTicketCacheSlotMutation(context.Background())
+	if err != nil {
+		return
+	}
 	defer unlock()
 	if !crossProcessSafe {
 		// Without serialization, deleting the slot could erase a replacement
@@ -297,7 +436,7 @@ func (k *KeyringTicketCache) delete(
 	}
 
 	previous, hadPrevious := k.read(get)
-	err := delete(k.Service, k.Key)
+	err = delete(k.Service, k.Key)
 	if err != nil && !errors.Is(err, keyring.ErrNotFound) {
 		return
 	}
@@ -328,7 +467,10 @@ func (k *KeyringTicketCache) reject(
 	if k == nil || ticket == "" {
 		return
 	}
-	unlock, crossProcessSafe := lockTicketCacheSlotMutation()
+	unlock, crossProcessSafe, err := lockTicketCacheSlotMutation(context.Background())
+	if err != nil {
+		return
+	}
 	defer unlock()
 
 	cached, ok := k.read(get)

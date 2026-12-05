@@ -22,12 +22,24 @@ the code and must be preserved.
 
 ### Vendored flock delta
 
-`vendor/github.com/gofrs/flock` is pinned at v0.12.1 but carries a local
-AIX/Solaris fix: fcntl lock ownership is keyed by both device and inode, not
-inode alone. Keep the regression test in
-`vendor/github.com/gofrs/flock/flock_unix_fcntl_test.go`. Before regenerating
-`vendor/`, verify that the chosen upstream release includes this fix; otherwise
-the generated copy can reintroduce cross-device lock collisions.
+`vendor/github.com/gofrs/flock` is pinned at v0.12.1 and carries local
+AIX/Solaris fcntl fixes: lock identity uses device+inode; failed probes do not
+become owners or close another instance's protecting descriptor; conversions
+preserve mode state and a failed read-to-write upgrade preserves the read lock;
+queued waiters are woken only after the previous owner's descriptor is closed.
+Keep the regression tests in `flock_unix_fcntl_test.go` and
+`flock_unix_test.go`. The vendored tests are skipped by the repository's normal
+`go test ./...`; run these on native hosts (cross-compilation does not execute
+the locking tests):
+
+```sh
+GOOS=aix GOARCH=ppc64 go test github.com/gofrs/flock
+GOOS=solaris GOARCH=amd64 go test github.com/gofrs/flock
+```
+
+Before regenerating `vendor/`, verify that the selected upstream source has all
+these fixes and regression coverage; do not assume a version bump preserves the
+local behavior.
 
 ## Key design decisions
 
@@ -173,9 +185,16 @@ Header-routed ticket keys use the canonical config endpoint identity and a
 versioned, length-prefixed digest. Rejected cached tickets get per-ticket
 keyring markers (hashes only, never raw tickets), so retiring one cannot erase a
 concurrent replacement. During `auth login`, publish a TFA ticket only after
-server verification, but before profile commit: if the later commit fails, the
-verified session remains available only for its exact route and the error must
-say so. Never cache an unverified route or expose credentials on lookup errors.
+server verification, but before profile commit. Recovery guidance that says the
+verified session remains available is allowed only after a usable same-user,
+same-route ticket is confirmed in the keyring; a failed/contended lock wait
+must be reported as such. An unavailable keyring remains best-effort but must
+not be described as a cached ticket. Ticket persistence waits are bounded and
+observe the command context so a stalled lock holder cannot delay login after
+Proxmox consumes a recovery code. Other best-effort marker/deletion operations
+also have bounded waits and skip unsafe mutations. The shared lock namespace is
+per OS user and must not depend on XDG cache settings. Never cache an unverified
+route or expose credentials on lookup errors.
 Login failures are `*protocol.APIError`s, which the transport returns without
 retrying, so a bad code is never re-sent or re-prompted.
 

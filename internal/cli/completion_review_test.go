@@ -134,7 +134,7 @@ func TestCompletionCachePruningIgnoresRelativeDirectories(t *testing.T) {
 	}
 }
 
-func TestCompletionCacheOperationsWaitForOtherProcessLock(t *testing.T) {
+func TestCompletionCacheOperationsSkipOtherProcessLock(t *testing.T) {
 	for _, mode := range []string{"write", "prune"} {
 		t.Run(mode, func(t *testing.T) {
 			dir := t.TempDir()
@@ -181,8 +181,19 @@ func TestCompletionCacheOperationsWaitForOtherProcessLock(t *testing.T) {
 				}
 				time.Sleep(5 * time.Millisecond)
 			}
-			// The child is a separate pc process with an independent descriptor.
-			// It must not publish or prune until this lock is released.
+			// Contention is best-effort: the child skips this cache operation
+			// rather than waiting and delaying the live completion request.
+			for {
+				if _, err := os.Stat(donePath); err == nil {
+					break
+				}
+				if time.Now().After(deadline) {
+					_ = lock.Unlock()
+					_ = cmd.Wait()
+					t.Fatalf("child did not finish while the cache lock was held\nstdout: %s\nstderr: %s", stdout.String(), stderr.String())
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
 			_, doneErr := os.Stat(donePath)
 			_, targetErr := os.Stat(target)
 			if err := lock.Unlock(); err != nil {
@@ -191,20 +202,92 @@ func TestCompletionCacheOperationsWaitForOtherProcessLock(t *testing.T) {
 			if waitErr := cmd.Wait(); waitErr != nil {
 				t.Fatalf("child cache operation: %v\nstdout: %s\nstderr: %s", waitErr, stdout.String(), stderr.String())
 			}
-			if doneErr == nil || (mode == "write" && !os.IsNotExist(targetErr)) || (mode == "prune" && targetErr != nil) {
+			if doneErr != nil || (mode == "write" && !os.IsNotExist(targetErr)) || (mode == "prune" && targetErr != nil) {
 				t.Fatalf("child changed cache while parent held the lock (done stat: %v, target stat: %v)", doneErr, targetErr)
 			}
-			if _, err := os.Stat(donePath); err != nil {
-				t.Fatalf("child did not finish after lock release: %v", err)
-			}
-			if mode == "write" {
-				if got := readCompCache(target)[compNodes]; len(got.Items) != 1 || got.Items[0].ID != "node" {
-					t.Fatalf("child-published cache = %#v, want node entry", got)
-				}
-			} else if _, err := os.Stat(target); !os.IsNotExist(err) {
-				t.Fatalf("child did not prune after lock release: %v", err)
-			}
 		})
+	}
+}
+
+func TestLiveCompletionReturnsSuggestionsWhenCacheLockIsContended(t *testing.T) {
+	isolateCache(t)
+	var hits int32
+	srv := completionServer(t, &hits)
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	t.Setenv("PVE_CLI_CONFIG", configPath)
+	t.Setenv("PVE_CLI_PROFILE", "")
+	t.Setenv("PVE_CLI_CONTEXT", "")
+	t.Setenv("PC_TEST_COMPLETION_SECRET", "secret")
+	if err := config.Save(configPath, &config.File{
+		CurrentContext: "home",
+		Contexts:       map[string]config.Context{"home": {Profile: "home"}},
+		Profiles: map[string]config.Profile{"home": {
+			Provider: "pve", Server: srv.URL,
+			Auth: config.AuthConfig{Type: "token", TokenID: "u@pam!c", SecretRef: "env:PC_TEST_COMPLETION_SECRET"},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f, err := config.Load(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings, err := config.Resolve(f, config.Overrides{Secret: "-", Warn: io.Discard})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := completionCachePath(settings)
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lock := flock.New(filepath.Join(dir, completionCacheLockName), flock.SetFlag(loginCredentialLockFileFlags()))
+	if err := lock.Lock(); err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Unlock()
+
+	started := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer cancel()
+	result, err := loadCompletion(ctx, config.Overrides{}, compGuests)
+	if err != nil {
+		t.Fatalf("live completion with contended cache: %v", err)
+	}
+	if len(result.items) == 0 || atomic.LoadInt32(&hits) == 0 {
+		t.Fatalf("contended cache suppressed live suggestions: items=%#v requests=%d", result.items, hits)
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Errorf("contended best-effort cache operations delayed live completion by %v", elapsed)
+	}
+	if cached := readCompCache(path)[compGuests]; len(cached.Items) != 0 {
+		t.Errorf("completion published into a cache with a contended lock: %#v", cached)
+	}
+}
+
+func TestCompletionCacheWriteSkipsBusyProcessMutex(t *testing.T) {
+	root := isolateCache(t)
+	dir := filepath.Join(root, "pve-cli")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "completion-busy.json")
+	completionCacheMu.Lock()
+	done := make(chan struct{})
+	go func() {
+		writeCompCache(path, compNodes, []compEntry{{ID: "node"}})
+		close(done)
+	}()
+	select {
+	case <-done:
+		completionCacheMu.Unlock()
+	case <-time.After(250 * time.Millisecond):
+		completionCacheMu.Unlock()
+		<-done
+		t.Fatal("completion cache write waited for a busy process mutex")
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("cache write published despite process-lock contention: %v", err)
 	}
 }
 

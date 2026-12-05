@@ -185,7 +185,7 @@ func newConfigHeaderCmd(a *app) *cobra.Command {
 		RunE: func(_ *cobra.Command, args []string) error {
 			path := config.DefaultPath()
 			return withLoginCredentialConfigLock(path, func() error {
-				f, profileName, profile, err := selectedHeaderProfile(a, path)
+				_, profileName, profile, err := selectedHeaderProfile(a, path)
 				if err != nil {
 					return err
 				}
@@ -193,6 +193,9 @@ func newConfigHeaderCmd(a *app) *cobra.Command {
 				name, value, err := config.ParseHeaderLine(args[0], "pc config header set")
 				if err != nil {
 					return err
+				}
+				if pveauth.URLHasQueryOrFragment(profile.Server) {
+					return fmt.Errorf("profile %q server URL must not include a query or fragment", profileName)
 				}
 				normalizedEndpoint, ok := config.NormalizeEndpoint(profile.Provider, profile.Server)
 				if !ok {
@@ -210,10 +213,7 @@ func newConfigHeaderCmd(a *app) *cobra.Command {
 					return err
 				}
 				headers[name] = value
-				profile.Headers = headers
-				profile.HeadersServer = normalizedEndpoint
-				f.Profiles[profileName] = profile
-				return config.Save(path, f)
+				return config.UpdateProfileHeaders(path, profileName, headers, normalizedEndpoint)
 			})
 		},
 	}
@@ -228,7 +228,7 @@ func newConfigHeaderCmd(a *app) *cobra.Command {
 			RunE: func(_ *cobra.Command, args []string) error {
 				path := config.DefaultPath()
 				return withLoginCredentialConfigLock(path, func() error {
-					f, profileName, profile, err := selectedHeaderProfile(a, path)
+					_, profileName, profile, err := selectedHeaderProfile(a, path)
 					if err != nil {
 						return err
 					}
@@ -256,8 +256,7 @@ func newConfigHeaderCmd(a *app) *cobra.Command {
 					if !changed {
 						return nil
 					}
-					f.Profiles[profileName] = profile
-					return config.Save(path, f)
+					return config.UpdateProfileHeaders(path, profileName, profile.Headers, profile.HeadersServer)
 				})
 			},
 		},
@@ -649,6 +648,7 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 			var ticketVerificationInitialCommittedRoute, ticketVerificationInitialSavedRoute, ticketVerificationEffectiveRoute loginHeaderRoute
 			var ticketCache *pveauth.KeyringTicketCache
 			var previousRouteTicket *pveauth.CachedTicket
+			var ticketCacheErr error
 			ticketCached := false
 			if auth.Type == "ticket" {
 				existing := f.Profiles[profile]
@@ -685,9 +685,12 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 				// only usable session. Publish the confirmed ticket under precisely
 				// the route that was verified before attempting the profile commit.
 				if ticketVerification.Verified && ticketVerification.TFA && ticketVerification.StagedTicket != nil {
-					ticketCache.Save(*ticketVerification.StagedTicket)
-					if cached, ok := ticketCache.Load(); ok && cached.User == user && cached.Ticket == ticketVerification.StagedTicket.Ticket {
+					if saveErr := ticketCache.SaveContext(cmd.Context(), *ticketVerification.StagedTicket); pveauth.IsTicketCacheLockError(saveErr) {
+						ticketCacheErr = saveErr
+					}
+					if cached, ok := ticketCache.Load(); ok && usableLoginTicketCacheEntry(cached, user, *ticketVerification.StagedTicket) {
 						ticketCached = true
+						ticketCacheErr = nil
 					}
 				}
 			}
@@ -784,6 +787,9 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 					if ticketCached {
 						return fmt.Errorf("ticket verification succeeded and a route-scoped TFA ticket was cached, but the profile commit failed: %w; the offline recovery command only saves/selects a profile and does not continue or verify this refused commit; restore the exact verified profile, provider, server, TLS settings, and effective header route before rerunning `pc auth login` non-interactively with PVE_CLI_OTP cleared and --otp/--otp-ref omitted (later commands can reuse the ticket only if that route selects it; see docs/configuration.md#recovering-a-verified-login-after-a-profile-commit-failure)", err)
 					}
+					if ticketCacheErr != nil {
+						return fmt.Errorf("ticket verification succeeded, ticket persistence failed, and the profile commit failed: %v; %w", ticketCacheErr, err)
+					}
 					return fmt.Errorf("ticket verification succeeded, but the profile commit failed and the route-scoped TFA ticket could not be cached: %w", err)
 				}
 				return err
@@ -796,11 +802,16 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 			if ticketVerification.TFA {
 				if ticketCached {
 					fmt.Fprintln(stderrWriter(), "[pc] two-factor login OK; ticket cached in the keyring (renewed while in use; re-run with --otp after ~2h idle)")
+				} else if ticketCacheErr != nil {
+					fmt.Fprintf(stderrWriter(), "[pc] two-factor login verified, but ticket persistence failed: %v\n", ticketCacheErr)
 				} else {
 					fmt.Fprintln(stderrWriter(), "[pc] two-factor login OK, but no keyring is available to cache the ticket; each command will need PVE_CLI_OTP or a terminal prompt")
 				}
 			}
 			fmt.Fprintf(os.Stdout, "saved profile %q and set it as the current context (%s)\n", profile, path)
+			if ticketVerification.TFA && !ticketCached && ticketCacheErr != nil {
+				return fmt.Errorf("ticket verification succeeded and the profile was saved, but the route-scoped TFA ticket was not persisted: %w", ticketCacheErr)
+			}
 			// One-time onboarding nudge: the command tree is deep, so shell
 			// completion is the fastest way to discover it. Stderr + TTY-gated
 			// so it never pollutes scripted/CI output.
@@ -868,6 +879,16 @@ func savedLoginHeaderRoute(profileName string, profile config.Profile, provider,
 
 func sameLoginHeaderRoute(a, b loginHeaderRoute) bool {
 	return a.provider == b.provider && a.endpoint == b.endpoint && a.headersFingerprint == b.headersFingerprint
+}
+
+// The cache instance already scopes this read to its provider, endpoint, user,
+// and effective header route. Accept an exact staged ticket or a later ticket
+// another process has published into that same slot.
+func usableLoginTicketCacheEntry(cached pveauth.CachedTicket, user string, staged pveauth.CachedTicket) bool {
+	if cached.User != user || cached.Ticket == "" {
+		return false
+	}
+	return cached.Ticket == staged.Ticket || cached.Issued.After(staged.Issued)
 }
 
 func canonicalLoginProvider(provider string) string {

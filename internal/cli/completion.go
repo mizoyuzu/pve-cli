@@ -56,8 +56,6 @@ const (
 	maxCompCacheBytes        = 8 << 20
 	maxCompletionPruneFiles  = 64
 	completionPruneInterval  = time.Minute
-	completionCacheLockWait  = 300 * time.Millisecond
-	completionCacheLockRetry = 5 * time.Millisecond
 	completionPruneStampMax  = 256
 	completionCacheLockName  = ".completion-cache.lock"
 	completionPruneStampName = ".completion-cache.pruned"
@@ -200,7 +198,9 @@ func writeCompCache(path, set string, items []compEntry) {
 	if path == "" {
 		return
 	}
-	completionCacheMu.Lock()
+	if !completionCacheMu.TryLock() {
+		return
+	}
 	defer completionCacheMu.Unlock()
 	dir := filepath.Dir(path)
 	if os.MkdirAll(filepath.Dir(dir), 0o700) != nil || !prepareCacheDir(dir) {
@@ -327,7 +327,9 @@ func pruneExpiredCompletionCacheFilesWithClock(dir string, now func() time.Time)
 	if dir == "" || !filepath.IsAbs(dir) || !cacheDirSafe(dir) {
 		return
 	}
-	completionCacheMu.Lock()
+	if !completionCacheMu.TryLock() {
+		return
+	}
 	defer completionCacheMu.Unlock()
 	lock, ok := lockCompletionCache(dir)
 	if !ok {
@@ -346,7 +348,9 @@ func maybePruneExpiredCompletionCacheFilesWithClock(dir string, now func() time.
 	if dir == "" || !filepath.IsAbs(dir) || !cacheDirSafe(dir) {
 		return
 	}
-	completionCacheMu.Lock()
+	if !completionCacheMu.TryLock() {
+		return
+	}
 	defer completionCacheMu.Unlock()
 	lock, ok := lockCompletionCache(dir)
 	if !ok {
@@ -365,8 +369,8 @@ func maybePruneExpiredCompletionCacheFilesWithClock(dir string, now func() time.
 }
 
 // lockCompletionCache takes the one stable lock shared by all cache files in a
-// directory. The bounded wait keeps completion responsive; on contention or an
-// untrusted coordination file, caching/pruning is skipped rather than racing.
+// directory, nonblockingly. On contention or an untrusted coordination file,
+// caching/pruning is skipped rather than racing or delaying live suggestions.
 func lockCompletionCache(dir string) (*flock.Flock, bool) {
 	if dir == "" || !filepath.IsAbs(dir) || !cacheDirSafe(dir) {
 		return nil, false
@@ -380,25 +384,10 @@ func lockCompletionCache(dir string) (*flock.Flock, bool) {
 		return nil, false
 	}
 	lock := flock.New(path, flock.SetFlag(loginCredentialLockFileFlags()))
-	ctx, cancel := context.WithTimeout(context.Background(), completionCacheLockWait)
-	defer cancel()
-	for {
-		locked, err := tryCompletionCacheLock(lock)
-		if err != nil {
-			_ = lock.Unlock()
-			return nil, false
-		}
-		if locked {
-			break
-		}
-		timer := time.NewTimer(completionCacheLockRetry)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			_ = lock.Unlock()
-			return nil, false
-		case <-timer.C:
-		}
+	locked, err := tryCompletionCacheLock(lock)
+	if err != nil || !locked {
+		_ = lock.Unlock()
+		return nil, false
 	}
 	// Fail closed if the directory or lock path was replaced while opening it.
 	if !cacheDirSafe(dir) {

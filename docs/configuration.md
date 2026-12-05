@@ -327,6 +327,11 @@ command says the ticket was not cached; it cannot be reused, so after fixing
 the commit problem you will need a new TOTP or recovery code. Failed or
 unavailable verification never publishes a ticket. Profile credentials and
 route changes still commit only after the existing checks pass.
+Ticket-cache mutation lock acquisition is bounded to 2 seconds; ticket saves
+also observe the command context. A busy lock never falls back to an unlocked
+slot mutation; if that wait prevents persistence, `auth login` reports the
+failure. A genuinely unavailable keyring remains best-effort and is reported as
+uncached; in either case, later commands may need a new TOTP or terminal prompt.
 
 #### Recovering a verified login after a profile-commit failure
 
@@ -391,14 +396,18 @@ its auth key changed), the provider writes a persistent rejection marker for
 that exact ticket and retries with a password login. The marker's account is a
 hash of the cache key and ticket, never the raw bearer ticket. It does not
 overwrite the cache slot, so a newer ticket published concurrently remains
-loadable. When the optional per-user ticket-cache lock is available, replacing
-or deleting a slot clears the marker for the displaced ticket. It never clears
-the marker for the ticket currently being published, so a concurrent rejection
-of that ticket remains effective. If the lock path is unavailable, best-effort
-saves and rejections continue without marker cleanup, and slot deletion is
-skipped; any stale marker is scoped to its exact ticket and does not affect a
-different ticket. A verified plain-password login marks the prior same-route
-cached TFA ticket rejected only after the profile commit succeeds.
+loadable. When the stable per-OS-user ticket-cache lock is available, replacing
+or deleting a slot clears the marker for the displaced ticket. The lock path is
+independent of `XDG_CACHE_HOME`, so processes sharing the OS keyring also share
+coordination. It never clears the marker for the ticket currently being
+published, so a concurrent rejection of that ticket remains effective. Lock
+contention is retried only up to the bounded wait; timeout/cancellation skips
+the mutation, and ticket-save lock failures are reported to the caller. If the
+lock namespace itself is unavailable, best-effort saves and exact-ticket
+rejections may continue without marker cleanup, while slot deletion is skipped;
+any stale marker is scoped to its exact ticket and does not affect a different
+ticket. A verified plain-password login marks the prior same-route cached TFA
+ticket rejected only after the profile commit succeeds.
 `auth login` refuses a non-loopback `http://` server, and warns when a
 recovery key is given on the command line. Proxmox tickets expire after 2 h, so
 after ~2 h without any command the next one needs a new code: it prompts on a terminal, takes

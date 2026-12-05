@@ -492,6 +492,13 @@ func absoluteLoginConfigPath(path string) (string, error) {
 }
 
 func isLoginCredentialLockContention(err error) bool {
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) && pathErr.Op == "open" {
+		// EACCES while opening the coordination file is a permissions failure,
+		// not advisory-lock contention. Retrying it only hides the path error
+		// until the transaction's overall timeout.
+		return false
+	}
 	return errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EWOULDBLOCK)
 }
 

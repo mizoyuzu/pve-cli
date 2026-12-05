@@ -1,8 +1,10 @@
 package config
 
 import (
+	"bytes"
 	"fmt"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -88,6 +90,187 @@ func SetValue(path, dotted, value string) (clearedHeaders bool, err error) {
 		return false, err
 	}
 	return clearedHeaders, nil
+}
+
+// UpdateProfileHeaders edits only the selected profile's headers and binding
+// in the original YAML document. Unlike Load followed by Save, this retains
+// comments and fields unknown to this version of pve-cli.
+func UpdateProfileHeaders(path, profileName string, headers Headers, headersServer string) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("read config %s: %w", path, err)
+	}
+	var document yaml.Node
+	if err := yaml.Unmarshal(data, &document); err != nil {
+		return fmt.Errorf("parse config %s: %w", path, err)
+	}
+	if len(document.Content) != 1 || document.Content[0].Kind != yaml.MappingNode {
+		return fmt.Errorf("parse config %s: expected a YAML mapping", path)
+	}
+	profiles, ok := yamlMappingValue(document.Content[0], "profiles")
+	if !ok || profiles.Kind != yaml.MappingNode {
+		return fmt.Errorf("profile %q not found in config", profileName)
+	}
+	profile, ok := yamlMappingValue(profiles, profileName)
+	if !ok || profile.Kind != yaml.MappingNode {
+		return fmt.Errorf("profile %q not found in config", profileName)
+	}
+
+	if err := updateYAMLHeaderMap(profile, headers); err != nil {
+		return err
+	}
+	if err := updateYAMLMappingScalar(profile, "headers_server", headersServer); err != nil {
+		return err
+	}
+
+	var encoded bytes.Buffer
+	encoder := yaml.NewEncoder(&encoded)
+	encoder.SetIndent(2)
+	if err := encoder.Encode(&document); err != nil {
+		return err
+	}
+	if err := encoder.Close(); err != nil {
+		return err
+	}
+	return writeConfigFile(path, encoded.Bytes())
+}
+
+func yamlMappingValue(mapping *yaml.Node, name string) (*yaml.Node, bool) {
+	if mapping == nil || mapping.Kind != yaml.MappingNode {
+		return nil, false
+	}
+	for i := 0; i+1 < len(mapping.Content); i += 2 {
+		key := mapping.Content[i]
+		if key.Kind == yaml.ScalarNode && key.Value == name {
+			return mapping.Content[i+1], true
+		}
+	}
+	return nil, false
+}
+
+func updateYAMLMappingScalar(mapping *yaml.Node, name, value string) error {
+	if mapping == nil || mapping.Kind != yaml.MappingNode {
+		return fmt.Errorf("cannot update %q in a non-map profile", name)
+	}
+	indices := yamlMappingIndices(mapping, name)
+	if value == "" {
+		deleteYAMLMappingIndices(mapping, indices)
+		return nil
+	}
+	if len(indices) == 0 {
+		mapping.Content = append(mapping.Content, yamlStringNode(name), yamlStringNode(value))
+		return nil
+	}
+	valueNode := mapping.Content[indices[0]+1]
+	if valueNode.Kind != yaml.ScalarNode {
+		valueNode = yamlStringNode(value)
+		mapping.Content[indices[0]+1] = valueNode
+	} else {
+		valueNode.Value = value
+		valueNode.Tag = "!!str"
+	}
+	deleteYAMLMappingIndices(mapping, indices[1:])
+	return nil
+}
+
+func updateYAMLHeaderMap(profile *yaml.Node, headers Headers) error {
+	if profile == nil || profile.Kind != yaml.MappingNode {
+		return fmt.Errorf("cannot update headers in a non-map profile")
+	}
+	indices := yamlMappingIndices(profile, "headers")
+	if len(headers) == 0 {
+		deleteYAMLMappingIndices(profile, indices)
+		return nil
+	}
+
+	var existing *yaml.Node
+	if len(indices) > 0 {
+		existing = profile.Content[indices[0]+1]
+		deleteYAMLMappingIndices(profile, indices[1:])
+	}
+	if existing == nil || existing.Kind != yaml.MappingNode {
+		existing = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+	}
+
+	remaining := make(map[string]string, len(headers))
+	for name, value := range headers {
+		remaining[name] = value
+	}
+	content := make([]*yaml.Node, 0, len(headers)*2)
+	for i := 0; i+1 < len(existing.Content); i += 2 {
+		key, value := existing.Content[i], existing.Content[i+1]
+		if key.Kind != yaml.ScalarNode {
+			continue
+		}
+		newValue, keep := remaining[key.Value]
+		remainingName := key.Value
+		if !keep {
+			canonical, err := CanonicalHeaderName(key.Value, "profile headers")
+			if err == nil {
+				newValue, keep = remaining[canonical]
+				remainingName = canonical
+			}
+		}
+		if !keep {
+			continue
+		}
+		if value.Kind != yaml.ScalarNode {
+			value = yamlStringNode(newValue)
+		} else {
+			value.Value = newValue
+			value.Tag = "!!str"
+		}
+		content = append(content, key, value)
+		delete(remaining, remainingName)
+	}
+	existing.Content = content
+	names := make([]string, 0, len(remaining))
+	for name := range remaining {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		existing.Content = append(existing.Content, yamlStringNode(name), yamlStringNode(remaining[name]))
+	}
+	if len(indices) == 0 {
+		profile.Content = append(profile.Content, yamlStringNode("headers"), existing)
+	} else {
+		profile.Content[indices[0]+1] = existing
+	}
+	return nil
+}
+
+func yamlMappingIndices(mapping *yaml.Node, name string) []int {
+	var indices []int
+	for i := 0; i+1 < len(mapping.Content); i += 2 {
+		key := mapping.Content[i]
+		if key.Kind == yaml.ScalarNode && strings.EqualFold(key.Value, name) {
+			indices = append(indices, i)
+		}
+	}
+	return indices
+}
+
+func deleteYAMLMappingIndices(mapping *yaml.Node, indices []int) {
+	if len(indices) == 0 {
+		return
+	}
+	remove := make(map[int]struct{}, len(indices))
+	for _, index := range indices {
+		remove[index] = struct{}{}
+	}
+	content := make([]*yaml.Node, 0, len(mapping.Content)-len(indices)*2)
+	for i := 0; i+1 < len(mapping.Content); i += 2 {
+		if _, ok := remove[i]; ok {
+			continue
+		}
+		content = append(content, mapping.Content[i], mapping.Content[i+1])
+	}
+	mapping.Content = content
+}
+
+func yamlStringNode(value string) *yaml.Node {
+	return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: value}
 }
 
 func isProfileHeadersPath(keys []string) bool {

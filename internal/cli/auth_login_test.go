@@ -754,12 +754,18 @@ func TestLoginCredentialLockIsSharedAcrossProcessesAndTMPDIRValues(t *testing.T)
 		t.Fatal("parent did not acquire the complete login lock set")
 	}
 
-	cmd := exec.Command(os.Args[0], "-test.run=^TestLoginCredentialLockIsSharedAcrossProcessesAndTMPDIRValues$")
+	childCtx, cancelChild := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelChild()
+	cmd := exec.CommandContext(childCtx, os.Args[0], "-test.run=^TestLoginCredentialLockIsSharedAcrossProcessesAndTMPDIRValues$")
 	cmd.Env = loginLockProbeEnv(os.Environ(), secondTemp, probeEnv)
 	output, childErr := cmd.CombinedOutput()
+	childTimedOut := errors.Is(childCtx.Err(), context.DeadlineExceeded)
 	close(release)
 	if err := <-done; err != nil {
 		t.Fatalf("parent lock transaction: %v", err)
+	}
+	if childTimedOut {
+		t.Fatalf("child login-lock probe timed out after parent lock release; output:\n%s", output)
 	}
 	if childErr != nil {
 		t.Fatalf("child login-lock probe failed: %v\n%s", childErr, output)
@@ -880,16 +886,22 @@ func TestLoginCredentialLockCandidateSetIsSharedAcrossProcesses(t *testing.T) {
 		{name: "fallback-only", index: 1},
 		{name: "preferred-only", index: 0},
 	} {
-		cmd := exec.Command(os.Args[0], "-test.run=^TestLoginCredentialLockCandidateSetIsSharedAcrossProcesses$")
+		childCtx, cancelChild := context.WithTimeout(context.Background(), 5*time.Second)
+		cmd := exec.CommandContext(childCtx, os.Args[0], "-test.run=^TestLoginCredentialLockCandidateSetIsSharedAcrossProcesses$")
 		cmd.Env = append(os.Environ(), probeEnv+"=1", rootsEnv+"="+strings.Join(roots, string(os.PathListSeparator)), indexEnv+"="+strconv.Itoa(probe.index))
 		output, childErr := cmd.CombinedOutput()
-		if childErr != nil {
+		childTimedOut := errors.Is(childCtx.Err(), context.DeadlineExceeded)
+		cancelChild()
+		if childTimedOut || childErr != nil {
 			releaseLocks()
 			if err := <-done; err != nil {
 				finished = true
 				t.Fatalf("parent lock transaction: %v", err)
 			}
 			finished = true
+			if childTimedOut {
+				t.Fatalf("child %s lock probe timed out after parent lock release\n%s", probe.name, output)
+			}
 			t.Fatalf("child %s lock probe failed: %v\n%s", probe.name, childErr, output)
 		}
 	}
@@ -1085,6 +1097,30 @@ func TestLoginCredentialLockRetriesContentionErrors(t *testing.T) {
 				t.Fatalf("contention %v was not retried: callback=%t attempts=%d", contention, called, attempts.Load())
 			}
 		})
+	}
+}
+
+func TestLoginCredentialLockOpenPermissionErrorFailsImmediately(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "permission.lock")
+	permissionErr := &os.PathError{Op: "open", Path: path, Err: syscall.EACCES}
+	originalTry := tryLoginCredentialFileLock
+	attempts := 0
+	tryLoginCredentialFileLock = func(context.Context, *flock.Flock, time.Duration) (bool, error) {
+		attempts++
+		return false, permissionErr
+	}
+	t.Cleanup(func() { tryLoginCredentialFileLock = originalTry })
+
+	called := false
+	err := withLoginCredentialLockPathsTimeout([]string{path}, time.Second, func() error {
+		called = true
+		return nil
+	})
+	if !errors.Is(err, syscall.EACCES) || !strings.Contains(err.Error(), path) {
+		t.Fatalf("lock-open error = %v, want immediate EACCES naming %q", err, path)
+	}
+	if attempts != 1 || called {
+		t.Fatalf("permission failure attempts=%d callback=%t; want one attempt and no transaction", attempts, called)
 	}
 }
 

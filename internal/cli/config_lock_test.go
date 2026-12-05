@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -111,18 +112,22 @@ func TestConfigFileLockProtectsSharedYAMLAcrossDisjointSystemLocks(t *testing.T)
 	ctx, cancelChild := context.WithCancel(context.Background())
 	cancel = cancelChild
 	child = exec.CommandContext(ctx, os.Args[0], "-test.run=^TestConfigFileLockProtectsSharedYAMLAcrossDisjointSystemLocks$")
-	stdout, err := child.StdoutPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
+	stdout, stdoutWriter := io.Pipe()
+	child.Stdout = stdoutWriter
 	var childStderr bytes.Buffer
 	child.Stderr = &childStderr
 	child.Env = configLockWorkerEnvironment(os.Environ(), path, globalRootB)
 	if err := child.Start(); err != nil {
+		_ = stdout.Close()
+		_ = stdoutWriter.Close()
 		t.Fatal(err)
 	}
 	childStarted = true
-	go func() { childDone <- child.Wait() }()
+	go func() {
+		err := child.Wait()
+		_ = stdoutWriter.Close()
+		childDone <- err
+	}()
 	ready := make(chan error, 1)
 	blocked := make(chan error, 1)
 	go func() {
@@ -133,6 +138,7 @@ func TestConfigFileLockProtectsSharedYAMLAcrossDisjointSystemLocks(t *testing.T)
 		}
 		ready <- err
 		if err != nil {
+			_, _ = io.Copy(io.Discard, reader)
 			return
 		}
 		line, err = reader.ReadString('\n')
@@ -140,6 +146,7 @@ func TestConfigFileLockProtectsSharedYAMLAcrossDisjointSystemLocks(t *testing.T)
 			err = fmt.Errorf("unexpected child lock result %q", line)
 		}
 		blocked <- err
+		_, _ = io.Copy(io.Discard, reader)
 	}()
 	select {
 	case err := <-ready:

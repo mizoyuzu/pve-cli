@@ -283,10 +283,17 @@ func (t *TicketProvider) login(ctx context.Context, useCache bool) error {
 		}
 		if age >= 0 && age < ticketLifetime {
 			err := t.renew(ctx, t.ticket)
-			if err == nil || !rejected(err) {
+			if err == nil {
 				// Renewed, or a transient failure (5xx, network): the
 				// current ticket is still valid, keep using it and try
 				// renewing again on the next request.
+				return nil
+			}
+			var cacheErr *ticketCachePersistenceError
+			if errors.As(err, &cacheErr) {
+				return err
+			}
+			if !rejected(err) {
 				return nil
 			}
 		}
@@ -311,6 +318,10 @@ func (t *TicketProvider) login(ctx context.Context, useCache bool) error {
 				err := t.renew(ctx, c.Ticket)
 				if err == nil {
 					return nil
+				}
+				var cacheErr *ticketCachePersistenceError
+				if errors.As(err, &cacheErr) {
+					return err
 				}
 				if !rejected(err) {
 					adopt() // transient failure: the cached ticket is still valid
@@ -359,7 +370,9 @@ func (t *TicketProvider) login(ctx context.Context, useCache bool) error {
 	t.set(res.cookies, res.csrf, res.ticket, t.clock())
 	t.tfaChain = t.tfa
 	if t.tfa {
-		t.save()
+		if err := t.save(ctx); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -429,7 +442,9 @@ func (t *TicketProvider) renew(ctx context.Context, ticket string) error {
 	}
 	t.set(res.cookies, res.csrf, res.ticket, t.clock())
 	if t.tfaChain {
-		t.save()
+		if err := t.save(ctx); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -473,16 +488,34 @@ func (t *TicketProvider) clear() {
 	t.fromCache, t.tfaChain = false, false
 }
 
+type ticketCachePersistenceError struct{ err error }
+
+func (e *ticketCachePersistenceError) Error() string { return e.err.Error() }
+func (e *ticketCachePersistenceError) Unwrap() error { return e.err }
+
 // save persists the current ticket. Caller holds t.mu.
-func (t *TicketProvider) save() {
+func (t *TicketProvider) save(ctx context.Context) error {
 	if t.Cache == nil || t.ticket == "" {
-		return
+		return nil
 	}
 	c := CachedTicket{User: t.user, Ticket: t.ticket, CSRF: t.csrf, Issued: t.issued}
 	for _, ck := range t.cookies {
 		c.Cookies = append(c.Cookies, CachedCookie{Name: ck.Name, Value: ck.Value})
 	}
+	if cache, ok := t.Cache.(ContextTicketCache); ok {
+		if err := cache.SaveContext(ctx, c); err != nil {
+			if IsTicketCacheLockError(err) {
+				return &ticketCachePersistenceError{err: fmt.Errorf("ticket cache persistence failed: %w", err)}
+			}
+			// The cache is best-effort when its backend is unavailable. The
+			// bounded lock failure above is different: silently proceeding would
+			// hide a potentially long wait after a one-time TFA code was consumed.
+			return nil
+		}
+		return nil
+	}
 	t.Cache.Save(c)
+	return nil
 }
 
 func rejectCachedTicket(cache TicketCache, ticket string) {

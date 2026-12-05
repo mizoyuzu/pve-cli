@@ -24,6 +24,7 @@ import (
 	"io"
 	"io/fs"
 	"math/rand"
+	"os"
 	"sync"
 	"syscall"
 	"time"
@@ -63,8 +64,14 @@ type inodeKey struct {
 
 // https://github.com/golang/go/blob/09aeb6e33ab426eff4676a3baf694d5a3019e9fc/src/cmd/go/internal/lockedfile/internal/filelock/filelock_fcntl.go#L37-L40
 type inodeLock struct {
+	owner   *Flock
+	pending *Flock
+	queue   []queuedLock
+}
+
+type queuedLock struct {
 	owner *Flock
-	queue []<-chan *Flock
+	ready chan struct{}
 }
 
 type cmdType int
@@ -75,9 +82,10 @@ const (
 )
 
 var (
-	mu     sync.Mutex
-	inodes = map[*Flock]inodeKey{}
-	locks  = map[inodeKey]inodeLock{}
+	mu           sync.Mutex
+	inodes       = map[*Flock]inodeKey{}
+	locks        = map[inodeKey]inodeLock{}
+	fcntlSetLock = setlkw
 )
 
 // Lock is a blocking call to try and take an exclusive file lock.
@@ -116,10 +124,6 @@ func (f *Flock) lock(locked *bool, flag lockType) error {
 	}
 
 	if f.fh == nil {
-		if err := f.setFh(f.flag); err != nil {
-			return err
-		}
-
 		defer f.ensureFhState()
 	}
 
@@ -128,147 +132,221 @@ func (f *Flock) lock(locked *bool, flag lockType) error {
 		return err
 	}
 
-	*locked = true
+	if locked == &f.l {
+		f.l, f.r = true, false
+	} else {
+		f.r, f.l = true, false
+	}
 
 	return nil
 }
 
 // https://github.com/golang/go/blob/09aeb6e33ab426eff4676a3baf694d5a3019e9fc/src/cmd/go/internal/lockedfile/internal/filelock/filelock_fcntl.go#L48
 func (f *Flock) doLock(cmd cmdType, lt lockType, blocking bool) (bool, error) {
-	// POSIX locks apply per inode and process,
-	// and the lock for an inode is released when *any* descriptor for that inode is closed.
-	// So we need to synchronize access to each inode internally,
-	// and must serialize lock and unlock calls that refer to the same inode through different descriptors.
-	fi, err := f.fh.Stat()
-	if err != nil {
-		return false, err
+	mu.Lock()
+	identity, known := inodes[f]
+	mu.Unlock()
+	if !known {
+		info, err := os.Stat(f.Path())
+		if errors.Is(err, os.ErrNotExist) {
+			return f.lockMissingPath(cmd, lt, blocking)
+		}
+		if err != nil {
+			return false, err
+		}
+		identity, err = inodeKeyFromFileInfo(info)
+		if err != nil {
+			return false, err
+		}
 	}
-
-	// Note(ldez): don't replace `syscall.Stat_t` by `unix.Stat_t` because `FileInfo.Sys()` returns `syscall.Stat_t`
-	stat := fi.Sys().(*syscall.Stat_t)
-	identity := inodeKey{device: uint64(stat.Dev), inode: uint64(stat.Ino)}
 
 	mu.Lock()
-
-	if i, dup := inodes[f]; dup && i != identity {
+	if previous, ok := inodes[f]; ok && previous != identity {
 		mu.Unlock()
-		return false, &fs.PathError{
-			Op:   lt.String(),
-			Path: f.Path(),
-			Err:  errors.New("inode for file changed since last Lock or RLock"),
-		}
+		return false, &fs.PathError{Op: lt.String(), Path: f.Path(), Err: errors.New("inode for file changed since last Lock or RLock")}
 	}
-
-	inodes[f] = identity
-
-	var wait chan *Flock
-
 	l := locks[identity]
-
 	switch {
 	case l.owner == f:
-		// This file already owns the lock, but the call may change its lock type.
-	case l.owner == nil:
-		// No owner: it's ours now.
-		l.owner = f
-
+		mu.Unlock()
+		return f.setKernelLock(identity, cmd, lt)
+	case l.pending == f:
+		mu.Unlock()
+		return f.acquirePendingLock(identity, cmd, lt)
+	case l.owner == nil && l.pending == nil:
+		l.pending = f
+		locks[identity] = l
+		mu.Unlock()
+		return f.acquirePendingLock(identity, cmd, lt)
 	case !blocking:
-		// Already owned: cannot take the lock.
 		mu.Unlock()
 		return false, nil
-
 	default:
-		// Already owned: add a channel to wait on.
-		wait = make(chan *Flock)
-		l.queue = append(l.queue, wait)
+		wait := make(chan struct{})
+		l.queue = append(l.queue, queuedLock{owner: f, ready: wait})
+		locks[identity] = l
+		// A queued request is registered only after entering the wait queue;
+		// it is not an inode owner until the kernel lock succeeds.
+		inodes[f] = identity
+		mu.Unlock()
+		<-wait
+		return f.doLock(cmd, lt, true)
 	}
+}
 
-	locks[identity] = l
-
-	mu.Unlock()
-
-	if wait != nil {
-		wait <- f
-	}
-
-	// Spurious EDEADLK errors arise on platforms that compute deadlock graphs at
-	// the process, rather than thread, level. Consider processes P and Q, with
-	// threads P.1, P.2, and Q.3. The following trace is NOT a deadlock, but will be
-	// reported as a deadlock on systems that consider only process granularity:
-	//
-	// 	P.1 locks file A.
-	// 	Q.3 locks file B.
-	// 	Q.3 blocks on file A.
-	// 	P.2 blocks on file B. (This is erroneously reported as a deadlock.)
-	// 	P.1 unlocks file A.
-	// 	Q.3 unblocks and locks file A.
-	// 	Q.3 unlocks files A and B.
-	// 	P.2 unblocks and locks file B.
-	// 	P.2 unlocks file B.
-	//
-	// These spurious errors were observed in practice on AIX and Solaris in
-	// cmd/go: see https://golang.org/issue/32817.
-	//
-	// We work around this bug by treating EDEADLK as always spurious. If there
-	// really is a lock-ordering bug between the interacting processes, it will
-	// become a livelock instead, but that's not appreciably worse than if we had
-	// a proper flock implementation (which generally does not even attempt to
-	// diagnose deadlocks).
-	//
-	// In the above example, that changes the trace to:
-	//
-	// 	P.1 locks file A.
-	// 	Q.3 locks file B.
-	// 	Q.3 blocks on file A.
-	// 	P.2 spuriously fails to lock file B and goes to sleep.
-	// 	P.1 unlocks file A.
-	// 	Q.3 unblocks and locks file A.
-	// 	Q.3 unlocks files A and B.
-	// 	P.2 wakes up and locks file B.
-	// 	P.2 unlocks file B.
-	//
-	// We know that the retry loop will not introduce a *spurious* livelock
-	// because, according to the POSIX specification, EDEADLK is only to be
-	// returned when “the lock is blocked by a lock from another process”.
-	// If that process is blocked on some lock that we are holding, then the
-	// resulting livelock is due to a real deadlock (and would manifest as such
-	// when using, for example, the flock implementation of this package).
-	// If the other process is *not* blocked on some other lock that we are
-	// holding, then it will eventually release the requested lock.
-
-	nextSleep := 1 * time.Millisecond
-	const maxSleep = 500 * time.Millisecond
-	for {
-		err = setlkw(f.fh.Fd(), cmd, lt)
-		if !errors.Is(err, unix.EDEADLK) {
-			break
+func (f *Flock) lockMissingPath(cmd cmdType, lt lockType, blocking bool) (bool, error) {
+	mu.Lock()
+	info, err := os.Stat(f.Path())
+	if errors.Is(err, os.ErrNotExist) {
+		// Serialize create+reservation with all local users of this inode. This
+		// preserves New's create-on-lock behavior without closing a descriptor
+		// behind another same-process lock owner.
+		if f.fh == nil {
+			if err := f.setFh(f.flag); err != nil {
+				mu.Unlock()
+				return false, err
+			}
 		}
-
-		time.Sleep(nextSleep)
-
-		nextSleep += nextSleep
-		if nextSleep > maxSleep {
-			nextSleep = maxSleep
-		}
-		// Apply 10% jitter to avoid synchronizing collisions when we finally unblock.
-		nextSleep += time.Duration((0.1*rand.Float64() - 0.05) * float64(nextSleep))
+		info, err = f.fh.Stat()
 	}
-
 	if err != nil {
-		f.doUnlock()
+		mu.Unlock()
+		return false, err
+	}
+	identity, err := inodeKeyFromFileInfo(info)
+	if err != nil {
+		mu.Unlock()
+		return false, err
+	}
+	l := locks[identity]
+	if l.owner == nil && l.pending == nil {
+		l.pending = f
+		locks[identity] = l
+		mu.Unlock()
+		return f.acquirePendingLock(identity, cmd, lt)
+	}
+	if f.fh != nil {
+		f.resetFh()
+	}
+	mu.Unlock()
+	return f.doLock(cmd, lt, blocking)
+}
 
+func inodeKeyFromFileInfo(info os.FileInfo) (inodeKey, error) {
+	if info == nil {
+		return inodeKey{}, errors.New("file information is unavailable")
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return inodeKey{}, errors.New("file information has no syscall.Stat_t identity")
+	}
+	return inodeKey{device: uint64(stat.Dev), inode: uint64(stat.Ino)}, nil
+}
+
+func (f *Flock) openAndVerify(identity inodeKey) error {
+	if f.fh == nil {
+		if err := f.setFh(f.flag); err != nil {
+			return err
+		}
+	}
+	info, err := f.fh.Stat()
+	if err != nil {
+		return err
+	}
+	openedIdentity, err := inodeKeyFromFileInfo(info)
+	if err != nil {
+		return err
+	}
+	if openedIdentity != identity {
+		f.resetFh()
+		return &fs.PathError{Op: "open", Path: f.Path(), Err: errors.New("inode for file changed while opening lock")}
+	}
+	return nil
+}
+
+func (f *Flock) setKernelLock(identity inodeKey, cmd cmdType, lt lockType) (bool, error) {
+	if err := f.openAndVerify(identity); err != nil {
+		return false, err
+	}
+	err := setKernelLockWithDeadlockRetry(f.fh.Fd(), cmd, lt)
+	if err != nil {
 		if cmd == tryLock && (errors.Is(err, unix.EACCES) || errors.Is(err, unix.EAGAIN)) {
 			return false, nil
 		}
-
-		return false, &fs.PathError{
-			Op:   lt.String(),
-			Path: f.Path(),
-			Err:  err,
-		}
+		return false, &fs.PathError{Op: lt.String(), Path: f.Path(), Err: err}
 	}
-
 	return true, nil
+}
+
+func (f *Flock) acquirePendingLock(identity inodeKey, cmd cmdType, lt lockType) (bool, error) {
+	if err := f.openAndVerify(identity); err != nil {
+		f.resetFh()
+		f.finishPendingLock(identity, false)
+		return false, err
+	}
+	err := setKernelLockWithDeadlockRetry(f.fh.Fd(), cmd, lt)
+	if err != nil {
+		// With fcntl locks, even a descriptor that failed to acquire a lock can
+		// release another instance's same-process lock when closed. Close this
+		// failed attempt before waking a queued waiter that may acquire next.
+		f.resetFh()
+		f.finishPendingLock(identity, false)
+		if cmd == tryLock && (errors.Is(err, unix.EACCES) || errors.Is(err, unix.EAGAIN)) {
+			return false, nil
+		}
+		return false, &fs.PathError{Op: lt.String(), Path: f.Path(), Err: err}
+	}
+	f.finishPendingLock(identity, true)
+	return true, nil
+}
+
+func (f *Flock) finishPendingLock(identity inodeKey, acquired bool) {
+	mu.Lock()
+	l := locks[identity]
+	if l.pending != f {
+		mu.Unlock()
+		return
+	}
+	l.pending = nil
+	if acquired {
+		l.owner = f
+		inodes[f] = identity
+		locks[identity] = l
+		mu.Unlock()
+		return
+	}
+	delete(inodes, f)
+	if len(l.queue) > 0 {
+		next := l.queue[0]
+		l.queue = l.queue[1:]
+		l.pending = next.owner
+		inodes[next.owner] = identity
+		locks[identity] = l
+		close(next.ready)
+	} else if l.owner == nil {
+		delete(locks, identity)
+	} else {
+		locks[identity] = l
+	}
+	mu.Unlock()
+}
+
+func setKernelLockWithDeadlockRetry(fd uintptr, cmd cmdType, lt lockType) error {
+	// AIX/Solaris may return a process-granularity false-positive EDEADLK.
+	nextSleep := time.Millisecond
+	const maxSleep = 500 * time.Millisecond
+	for {
+		err := fcntlSetLock(fd, cmd, lt)
+		if !errors.Is(err, unix.EDEADLK) {
+			return err
+		}
+		time.Sleep(nextSleep)
+		nextSleep *= 2
+		if nextSleep > maxSleep {
+			nextSleep = maxSleep
+		}
+		nextSleep += time.Duration((0.1*rand.Float64() - 0.05) * float64(nextSleep))
+	}
 }
 
 func (f *Flock) Unlock() error {
@@ -292,44 +370,47 @@ func (f *Flock) Unlock() error {
 
 // https://github.com/golang/go/blob/09aeb6e33ab426eff4676a3baf694d5a3019e9fc/src/cmd/go/internal/lockedfile/internal/filelock/filelock_fcntl.go#L163
 func (f *Flock) doUnlock() (err error) {
-	var owner *Flock
-
 	mu.Lock()
-
 	identity, ok := inodes[f]
-	if ok {
-		owner = locks[identity].owner
-	}
-
+	l := locks[identity]
+	isOwner := ok && l.owner == f
 	mu.Unlock()
-	if !ok {
+	if !isOwner {
 		return nil
 	}
 
-	if owner == f {
-		err = setlkw(f.fh.Fd(), waitLock, unix.F_UNLCK)
+	if err := fcntlSetLock(f.fh.Fd(), waitLock, unix.F_UNLCK); err != nil {
+		return err
 	}
+
+	// Closing any descriptor for this inode can release this process's record
+	// lock. Close the old owner's descriptor before waking a queued waiter, so
+	// its subsequent F_SETLKW acquisition cannot be undone by this close.
+	f.resetFh()
 
 	mu.Lock()
-
-	l := locks[identity]
-
-	if len(l.queue) == 0 {
-		// No waiters: remove the map entry.
+	l = locks[identity]
+	if l.owner != f {
+		mu.Unlock()
+		return nil
+	}
+	l.owner = nil
+	delete(inodes, f)
+	if len(l.queue) > 0 {
+		next := l.queue[0]
+		l.queue = l.queue[1:]
+		l.pending = next.owner
+		inodes[next.owner] = identity
+		locks[identity] = l
+		close(next.ready)
+	} else if l.pending == nil {
 		delete(locks, identity)
 	} else {
-		// The first waiter is sending us their file now.
-		// Receive it and update the queue.
-		l.owner = <-l.queue[0]
-		l.queue = l.queue[1:]
 		locks[identity] = l
 	}
-
-	delete(inodes, f)
-
 	mu.Unlock()
 
-	return err
+	return nil
 }
 
 // TryLock is the preferred function for taking an exclusive file lock.
@@ -367,10 +448,6 @@ func (f *Flock) try(locked *bool, flag lockType) (bool, error) {
 	}
 
 	if f.fh == nil {
-		if err := f.setFh(f.flag); err != nil {
-			return false, err
-		}
-
 		defer f.ensureFhState()
 	}
 
@@ -379,7 +456,13 @@ func (f *Flock) try(locked *bool, flag lockType) (bool, error) {
 		return false, err
 	}
 
-	*locked = hasLock
+	if hasLock {
+		if locked == &f.l {
+			f.l, f.r = true, false
+		} else {
+			f.r, f.l = true, false
+		}
+	}
 
 	return hasLock, nil
 }

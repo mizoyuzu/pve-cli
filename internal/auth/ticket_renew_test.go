@@ -1,6 +1,8 @@
 package auth
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -24,6 +26,15 @@ type synchronizedTicketCache struct {
 	ticket   CachedTicket
 	has      bool
 	rejected map[string]struct{}
+}
+
+type failingContextTicketCache struct{ err error }
+
+func (*failingContextTicketCache) Load() (CachedTicket, bool) { return CachedTicket{}, false }
+func (*failingContextTicketCache) Save(CachedTicket)          {}
+func (*failingContextTicketCache) Delete()                    {}
+func (c *failingContextTicketCache) SaveContext(context.Context, CachedTicket) error {
+	return &TicketCacheLockError{err: c.err}
 }
 
 func (c *synchronizedTicketCache) Load() (CachedTicket, bool) {
@@ -103,6 +114,21 @@ func cookieValue(t *testing.T, tp *TicketProvider) string {
 		t.Fatalf("no auth cookie: %v", err)
 	}
 	return c.Value
+}
+
+func TestTicketProviderPropagatesTicketCacheLockFailure(t *testing.T) {
+	tp := &TicketProvider{
+		user:   tfaUser,
+		ticket: "PVE:verified",
+		csrf:   "csrf",
+		issued: time.Now(),
+		Cache:  &failingContextTicketCache{err: context.DeadlineExceeded},
+	}
+	err := tp.save(context.Background())
+	var persistenceErr *ticketCachePersistenceError
+	if !errors.As(err, &persistenceErr) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("ticket save error = %v, want propagated bounded cache-lock failure", err)
+	}
 }
 
 // A 5xx while renewing an in-memory ticket keeps the still-valid ticket (no
@@ -235,6 +261,7 @@ func TestTicketInvalidateBypassesCacheWithoutDeleting(t *testing.T) {
 }
 
 func TestTicketInvalidateRetiresPersistedTicketAcrossProviders(t *testing.T) {
+	useTicketCacheTestLockDir(t)
 	keyring.MockInit()
 	s := &renewServer{}
 	srv := s.start(t)

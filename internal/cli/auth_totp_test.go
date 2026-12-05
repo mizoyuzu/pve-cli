@@ -37,6 +37,28 @@ const (
 	totpTicket       = "PVE:ops@pve:6560A2B1::full"
 )
 
+func TestUsableLoginTicketCacheEntryAcceptsNewerSameRouteTicket(t *testing.T) {
+	issued := time.Now()
+	staged := auth.CachedTicket{User: totpUser, Ticket: "PVE:staged", Issued: issued}
+	for _, tc := range []struct {
+		name   string
+		cached auth.CachedTicket
+		want   bool
+	}{
+		{name: "exact staged ticket", cached: staged, want: true},
+		{name: "newer same user route ticket", cached: auth.CachedTicket{User: totpUser, Ticket: "PVE:newer", Issued: issued.Add(time.Second)}, want: true},
+		{name: "older different ticket", cached: auth.CachedTicket{User: totpUser, Ticket: "PVE:older", Issued: issued.Add(-time.Second)}},
+		{name: "different user", cached: auth.CachedTicket{User: "other@pve", Ticket: "PVE:newer", Issued: issued.Add(time.Second)}},
+		{name: "empty ticket", cached: auth.CachedTicket{User: totpUser, Issued: issued.Add(time.Second)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := usableLoginTicketCacheEntry(tc.cached, totpUser, staged); got != tc.want {
+				t.Errorf("usableLoginTicketCacheEntry() = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
 // totpServer emulates PVE's TFA login and a /version endpoint that only
 // accepts the full (TFA-confirmed) ticket.
 type totpServer struct {

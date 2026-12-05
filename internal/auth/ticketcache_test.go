@@ -30,6 +30,27 @@ func useTicketCacheTestLockDir(t *testing.T) string {
 	return dir
 }
 
+func TestDefaultTicketCacheLockDirIgnoresXDGCacheHome(t *testing.T) {
+	first := t.TempDir()
+	second := t.TempDir()
+	t.Setenv("XDG_CACHE_HOME", first)
+	firstDir, err := defaultTicketCacheLockDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_CACHE_HOME", second)
+	secondDir, err := defaultTicketCacheLockDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if firstDir != secondDir {
+		t.Fatalf("ticket lock namespace changed with XDG_CACHE_HOME: %q != %q", firstDir, secondDir)
+	}
+	if strings.HasPrefix(firstDir, first) || strings.HasPrefix(firstDir, second) {
+		t.Fatalf("ticket lock namespace is cache-directory-specific: %q", firstDir)
+	}
+}
+
 func TestKeyringTicketCacheKeyIncludesProvider(t *testing.T) {
 	if got := NewKeyringTicketCache("svc", "pbs", "https://h:8007/", "u@pbs").Key; got != "ticket:pbs:u@pbs@https://h:8007" {
 		t.Errorf("pbs key = %q", got)
@@ -630,6 +651,45 @@ func TestKeyringTicketCacheMutationWaitsForExternalSlotLock(t *testing.T) {
 	entriesMu.Unlock()
 	if !strings.Contains(got, `"ticket":"T1"`) {
 		t.Fatalf("slot after locked Save = %q, want T1 (lock dir %q)", got, lockDir)
+	}
+}
+
+func TestKeyringTicketCacheSaveContextTimeoutDoesNotMutate(t *testing.T) {
+	lockDir := useTicketCacheTestLockDir(t)
+	cache := NewKeyringTicketCache("svc", "pve", "https://h", "u@pam", "route")
+	path, err := ticketCacheMutationLockPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	held := flock.New(path)
+	if err := held.Lock(); err != nil {
+		t.Fatal(err)
+	}
+	defer held.Unlock()
+
+	setCalled := false
+	ctx, cancel := context.WithTimeout(context.Background(), 75*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err = cache.saveContext(ctx, CachedTicket{User: "u@pam", Ticket: "T1"},
+		func(string, string) (string, error) { return "", keyring.ErrNotFound },
+		func(string, string, string) error { setCalled = true; return nil },
+		func(string, string) error { return nil },
+	)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("SaveContext error = %v, want bounded lock deadline", err)
+	}
+	if !IsTicketCacheLockError(err) {
+		t.Fatalf("SaveContext error = %v, want a distinguishable ticket-cache lock error", err)
+	}
+	if setCalled {
+		t.Fatal("ticket slot was mutated after the shared lock timed out")
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Errorf("timed-out ticket Save took %v, want under one second", elapsed)
+	}
+	if _, err := os.Stat(filepath.Join(lockDir, ticketCacheMutationLockName)); err != nil {
+		t.Fatalf("lock file missing after timeout: %v", err)
 	}
 }
 

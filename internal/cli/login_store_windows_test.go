@@ -32,8 +32,8 @@ func TestAbsoluteLoginConfigPathPreservesDriveRelativePath(t *testing.T) {
 		t.Fatal(err)
 	}
 	drive := filepath.VolumeName(cwd)
-	if drive == "" {
-		t.Fatalf("current directory %q has no Windows drive or share volume", cwd)
+	if len(drive) != 2 || drive[1] != ':' {
+		t.Skipf("drive-relative path semantics require a drive-letter checkout, got %q", cwd)
 	}
 
 	got, err := absoluteLoginConfigPath(drive + `relative\config.yaml`)
