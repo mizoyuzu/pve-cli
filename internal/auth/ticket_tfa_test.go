@@ -149,19 +149,21 @@ func TestTicketTFAChallengeWithOTP(t *testing.T) {
 	}
 }
 
-func TestTicketTFAPasswordLoginStillPropagatesCacheLockFailure(t *testing.T) {
+func TestTicketTFAPasswordLoginUsesInMemoryTicketWhenCacheLockFails(t *testing.T) {
 	s := &tfaServer{}
 	tp, _ := newTFA(t, s)
 	tp.OTP = tfaCode
 	tp.Cache = &failingContextTicketCache{err: context.DeadlineExceeded}
 
-	if _, err := applyGet(t, tp); err == nil {
-		t.Fatal("TFA password login succeeded despite failing to persist its one-time-code ticket")
-	} else {
-		var persistenceErr *ticketCachePersistenceError
-		if !errors.As(err, &persistenceErr) || !IsTicketCacheLockError(err) {
-			t.Fatalf("TFA login error = %v, want propagated ticket-cache lock failure", err)
-		}
+	req, err := applyGet(t, tp)
+	if err != nil {
+		t.Fatalf("TFA password login failed after cache lock failure: %v", err)
+	}
+	if cookie, err := req.Cookie("PVEAuthCookie"); err != nil || cookie.Value != tfaTicket {
+		t.Fatalf("request auth cookie = %v, %v; want in-memory TFA ticket", cookie, err)
+	}
+	if !tp.TFA() {
+		t.Fatal("TFA() = false after successful challenge")
 	}
 	if len(s.posts) != 2 || s.posts[1]["password"] != "totp:"+tfaCode {
 		t.Fatalf("TFA login requests = %#v, want password and consumed one-time code", s.posts)

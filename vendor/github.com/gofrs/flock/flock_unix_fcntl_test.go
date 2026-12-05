@@ -5,6 +5,7 @@ package flock
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -189,31 +190,146 @@ func TestMismatchedDescriptorDoesNotCloseAnotherLocalOwnersLock(t *testing.T) {
 }
 
 func TestPersistentFcntlEDEADLKIsBoundedAndPreservesSharedMode(t *testing.T) {
+	if path := os.Getenv(fcntlPersistentEDEADLKPathEnv); path != "" {
+		f := New(path)
+		if err := f.RLock(); err != nil {
+			t.Fatal(err)
+		}
+		defer f.Unlock()
+
+		original := fcntlSetLock
+		calls := 0
+		fcntlSetLock = func(uintptr, cmdType, lockType) error {
+			calls++
+			return unix.EDEADLK
+		}
+		defer func() { fcntlSetLock = original }()
+
+		if err := f.Lock(); !errors.Is(err, unix.EDEADLK) {
+			t.Fatalf("blocking upgrade error = %v, want persistent EDEADLK", err)
+		}
+		if calls != maxFcntlDeadlockRetries {
+			t.Errorf("EDEADLK attempts = %d, want bounded %d", calls, maxFcntlDeadlockRetries)
+		}
+		if !f.RLocked() || f.Locked() {
+			t.Errorf("failed EDEADLK upgrade changed shared state: locked=%t rlocked=%t", f.Locked(), f.RLocked())
+		}
+		return
+	}
+
 	path := filepath.Join(t.TempDir(), "lock")
 	if err := os.WriteFile(path, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	f := New(path)
-	if err := f.RLock(); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestPersistentFcntlEDEADLKIsBoundedAndPreservesSharedMode$")
+	cmd.Env = append(os.Environ(), fcntlPersistentEDEADLKPathEnv+"="+path)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			t.Fatalf("persistent EDEADLK subprocess timed out: %v\n%s", err, output)
+		}
+		t.Fatalf("persistent EDEADLK subprocess: %v\n%s", err, output)
+	}
+}
+
+const fcntlPersistentEDEADLKPathEnv = "GOFRS_FLOCK_TEST_PERSISTENT_EDEADLK_PATH"
+
+func TestDeferredCloseDescriptorBudgetBackpressure(t *testing.T) {
+	dir := t.TempDir()
+	protectedPath := filepath.Join(dir, "protected")
+	expectedPath := filepath.Join(dir, "expected")
+	for _, path := range []string{protectedPath, expectedPath} {
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	owner := New(protectedPath)
+	if err := owner.Lock(); err != nil {
 		t.Fatal(err)
 	}
-	defer f.Unlock()
+	defer owner.Unlock()
 
-	original := fcntlSetLock
-	calls := 0
-	fcntlSetLock = func(uintptr, cmdType, lockType) error {
-		calls++
-		return unix.EDEADLK
+	info, err := os.Stat(expectedPath)
+	if err != nil {
+		t.Fatal(err)
 	}
-	defer func() { fcntlSetLock = original }()
-	if err := f.Lock(); !errors.Is(err, unix.EDEADLK) {
-		t.Fatalf("blocking upgrade error = %v, want persistent EDEADLK", err)
+	expectedIdentity, err := inodeKeyFromFileInfo(info)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if calls != maxFcntlDeadlockRetries {
-		t.Errorf("EDEADLK attempts = %d, want bounded %d", calls, maxFcntlDeadlockRetries)
+	protectedInfo, err := os.Stat(protectedPath)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !f.RLocked() || f.Locked() {
-		t.Errorf("failed EDEADLK upgrade changed shared state: locked=%t rlocked=%t", f.Locked(), f.RLocked())
+	protectedIdentity, err := inodeKeyFromFileInfo(protectedInfo)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	deferredDescriptors := make([]*os.File, 0, maxDeferredCloseDescriptors)
+	for i := 0; i < maxDeferredCloseDescriptors; i++ {
+		probe := New(expectedPath)
+		probe.fh, err = os.OpenFile(protectedPath, os.O_RDWR, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		deferredDescriptors = append(deferredDescriptors, probe.fh)
+		if err := probe.openAndVerify(expectedIdentity); err == nil {
+			t.Fatalf("mismatched descriptor probe %d unexpectedly succeeded", i)
+		}
+		if probe.fh != nil {
+			t.Fatalf("mismatched descriptor probe %d retained its descriptor", i)
+		}
+	}
+
+	mu.Lock()
+	protected := locks[protectedIdentity]
+	mu.Unlock()
+	if protected.owner != owner || len(protected.deferredClose) != maxDeferredCloseDescriptors {
+		t.Fatalf("deferred state: owner=%p deferred=%d, want owner=%p and budget %d", protected.owner, len(protected.deferredClose), owner, maxDeferredCloseDescriptors)
+	}
+
+	candidate := New(expectedPath)
+	if err := candidate.Lock(); !errors.Is(err, errDeferredCloseBudgetExceeded) {
+		t.Fatalf("lock with exhausted deferred-descriptor budget = %v, want budget error", err)
+	} else {
+		var pathErr *fs.PathError
+		if !errors.As(err, &pathErr) || pathErr.Op == "open" {
+			t.Fatalf("budget error = %v, want a non-open path error", err)
+		}
+	}
+	if candidate.fh != nil {
+		t.Fatal("lock rejected at the descriptor budget left an open descriptor")
+	}
+	mu.Lock()
+	_, candidateRegistered := inodes[candidate]
+	_, expectedLockRegistered := locks[expectedIdentity]
+	mu.Unlock()
+	if candidateRegistered || expectedLockRegistered {
+		t.Fatalf("failed budget-limited probe left registry state: candidate=%t lock=%t", candidateRegistered, expectedLockRegistered)
+	}
+
+	if err := owner.Unlock(); err != nil {
+		t.Fatal(err)
+	}
+	for i, descriptor := range deferredDescriptors {
+		if _, err := descriptor.Stat(); err == nil {
+			t.Errorf("deferred descriptor %d remained open after owner unlock", i)
+		}
+	}
+	mu.Lock()
+	_, ownerRegistered := inodes[owner]
+	_, protectedLockRegistered := locks[protectedIdentity]
+	deferredCount := 0
+	for _, lock := range locks {
+		deferredCount += len(lock.deferredClose)
+	}
+	mu.Unlock()
+	if ownerRegistered || protectedLockRegistered || deferredCount != 0 {
+		t.Fatalf("owner unlock left registry state: owner=%t lock=%t deferred=%d", ownerRegistered, protectedLockRegistered, deferredCount)
 	}
 }
 

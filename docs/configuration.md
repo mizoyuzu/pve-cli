@@ -160,8 +160,9 @@ new header to the profile's current normalized endpoint.
 Header edits preserve comments and unrelated YAML fields, but conservatively
 refuse when the config root, profiles mapping, selected profile, or the fields
 it edits (`headers`, `headers_server`) use YAML anchors, aliases, or merge keys.
-Edit those configurations directly so shared or inherited values are not
-changed unexpectedly.
+They also refuse aliased mapping keys that resolve to either edited field. Edit
+those configurations directly so shared or inherited values are not changed
+unexpectedly.
 
 > **Security:** values saved with `pc config header set` are stored in the
 > config file in plaintext. The app-managed config file is written with mode
@@ -328,16 +329,20 @@ can be reused for that verified route without another TFA/recovery-code
 exchange, after the profile and route are restored as described below. A cached
 ticket alone does not resume login: an invocation must resolve a
 profile/provider/endpoint/header route that selects the same cache slot. If
-cache persistence could not be confirmed and the config commit also fails, the
-command says the ticket was not cached; it cannot be reused, so after fixing
-the commit problem you will need a new TOTP or recovery code. Failed or
-unavailable verification never publishes a ticket. Profile credentials and
-route changes still commit only after the existing checks pass.
+cache persistence could not be confirmed but the profile commit succeeds,
+`auth login` prints a warning and still succeeds; the ticket cannot be reused,
+so later commands may need a new TOTP or recovery code. If cache persistence
+could not be confirmed and the profile commit also fails, the command reports
+both failures; the ticket cannot be reused, so after fixing the commit problem
+you will need a new code. Failed or unavailable verification never publishes a
+ticket. Profile credentials and route changes still commit only after the
+existing checks pass.
 Ticket-cache mutation lock acquisition is bounded to 2 seconds; ticket saves
 also observe the command context. A busy lock never falls back to an unlocked
-slot mutation; if that wait prevents persistence, `auth login` reports the
-failure. A genuinely unavailable keyring remains best-effort and is reported as
-uncached; in either case, later commands may need a new TOTP or terminal prompt.
+slot mutation; if that wait prevents persistence, explicit `auth login` warns
+after saving/selecting the profile instead of failing the completed login. A
+genuinely unavailable keyring remains best-effort and is reported as uncached;
+in either case, later commands may need a new TOTP or terminal prompt.
 
 #### Recovering a verified login after a profile-commit failure
 
@@ -398,9 +403,10 @@ which keeps the TFA state and does not
 ask for a code; a long-running command renews its in-memory ticket the same
 way and attempts to update the cache. Renewal persistence is best-effort for
 ordinary authenticated requests: if the bounded cache lock is unavailable, the
-renewed in-memory ticket is still sent with the request. The initial TFA
-password login remains fail-closed when its ticket cannot be persisted after a
-one-time code is consumed. If renewal hits a server error, the still-valid
+renewed in-memory ticket is still sent with the request. Initial request-time
+TFA password-login persistence is also best-effort: the challenge has already
+produced a usable in-memory ticket, which authenticates the request even if the
+cache lock is unavailable. If renewal hits a server error, the still-valid
 ticket stays in use. If the server rejects a cached ticket on first use (e.g.
 its auth key changed), the provider writes a persistent rejection marker for
 that exact ticket and retries with a password login. The marker's account is a
@@ -412,8 +418,11 @@ independent of `XDG_CACHE_HOME`, so processes sharing the OS keyring also share
 coordination. It never clears the marker for the ticket currently being
 published, so a concurrent rejection of that ticket remains effective. Lock
 contention is retried only up to the bounded wait; timeout/cancellation skips
-the mutation, and initial TFA ticket-save lock failures are reported to the
-caller. A plain-password login still succeeds if retiring its previous cached
+the mutation. Explicit `auth login` reports a cache-write failure as a warning
+after a successful profile save; it does not ask the user to spend another
+one-time code or create another credential generation. A profile commit failure
+still returns an error, including the ticket persistence failure when both
+occur. A plain-password login still succeeds if retiring its previous cached
 ticket cannot acquire that lock; it emits a warning instead. If the
 lock namespace itself is unavailable, best-effort saves and exact-ticket
 rejections may continue without marker cleanup, while slot deletion is skipped;

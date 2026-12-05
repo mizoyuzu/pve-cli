@@ -26,7 +26,9 @@ the code and must be preserved.
 AIX/Solaris fcntl fixes: lock identity uses device+inode; failed probes do not
 become owners or close another instance's protecting descriptor; conversions
 preserve mode state and a failed read-to-write upgrade preserves the read lock;
-queued waiters are woken only after the previous owner's descriptor is closed.
+queued waiters are woken only after the previous owner's descriptor is closed;
+deferred descriptor retention is globally bounded with backpressure before new
+descriptors are opened.
 Keep the regression tests in `flock_unix_fcntl_test.go` and
 `flock_unix_test.go`. The vendored tests are skipped by the repository's normal
 `go test ./...`; run these on native hosts (cross-compilation does not execute
@@ -192,9 +194,11 @@ same-route ticket is confirmed in the keyring; a failed/contended lock wait
 must be reported as such. An unavailable keyring remains best-effort but must
 not be described as a cached ticket. Ticket persistence waits are bounded and
 observe the command context so a stalled lock holder cannot delay login after
-Proxmox consumes a recovery code. Initial TFA password-login persistence remains
-fail-closed, while routine renewal persistence is best-effort and the renewed
-in-memory ticket still authenticates the current request. Failure to retire a
+Proxmox consumes a recovery code. Initial request-time TFA password-login and
+routine renewal persistence are both best-effort because the in-memory ticket
+still authenticates the current request. Explicit `auth login` reports a ticket
+cache write failure as a warning after the profile is saved, and succeeds;
+profile-commit failures still report the combined error. Failure to retire a
 previous ticket after a successful plain-password login is surfaced as a warning
 without failing login. Other best-effort marker/deletion operations also have
 bounded waits and skip unsafe mutations. The shared lock namespace is

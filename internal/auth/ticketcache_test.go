@@ -258,6 +258,35 @@ func TestKeyringTicketCacheRejectContextReportsLockContention(t *testing.T) {
 	}
 }
 
+func TestKeyringTicketCacheRejectContextReportsMarkerWriteFailure(t *testing.T) {
+	useTicketCacheTestLockDir(t)
+	cache := NewKeyringTicketCache("svc", "pve", "https://h", "u@pam", "route")
+	markerErr := errors.New("injected keyring marker write failure")
+	deleteCalled := false
+	get := func(service, account string) (string, error) {
+		if service != cache.Service || account != cache.Key {
+			return "", keyring.ErrNotFound
+		}
+		return `{"user":"u@pam","ticket":"T1"}`, nil
+	}
+	set := func(_, _, _ string) error { return markerErr }
+	delete := func(_, _ string) error {
+		deleteCalled = true
+		return nil
+	}
+
+	err := cache.rejectContext(context.Background(), "T1", get, set, delete)
+	if !errors.Is(err, markerErr) {
+		t.Fatalf("rejectContext error = %v, want marker-write failure", err)
+	}
+	if IsTicketCacheLockError(err) {
+		t.Fatalf("rejectContext marker-write error = %v, must not be classified as a lock error", err)
+	}
+	if deleteCalled {
+		t.Fatal("rejectContext attempted cleanup after marker write failed")
+	}
+}
+
 func TestKeyringTicketCacheRejectDoesNotMarkAReplacement(t *testing.T) {
 	useTicketCacheTestLockDir(t)
 	keyring.MockInit()

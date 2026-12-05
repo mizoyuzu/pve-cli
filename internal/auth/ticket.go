@@ -84,7 +84,7 @@ func isLoopbackHost(host string) bool {
 // NeedTFA). The provider answers it with a second /access/ticket call carrying
 // tfa-challenge=<challenge> and password=totp:<code>. Because the password
 // alone can't produce a usable ticket for such a user, a TFA-confirmed ticket
-// is persisted in Cache and renewed from there on later runs.
+// is persisted best-effort in Cache and renewed from there on later runs.
 type TicketProvider struct {
 	baseURL  string // e.g. https://host:8006
 	user     string // user@realm
@@ -362,9 +362,9 @@ func (t *TicketProvider) login(ctx context.Context, useCache bool) error {
 	t.set(res.cookies, res.csrf, res.ticket, t.clock())
 	t.tfaChain = t.tfa
 	if t.tfa {
-		if err := t.save(ctx); err != nil {
-			return err
-		}
+		// The one-time code has already produced a usable in-memory ticket.
+		// Persistence is best-effort so a cache lock cannot fail this request.
+		_ = t.save(ctx)
 	}
 	return nil
 }
@@ -434,10 +434,8 @@ func (t *TicketProvider) renew(ctx context.Context, ticket string) error {
 	}
 	t.set(res.cookies, res.csrf, res.ticket, t.clock())
 	if t.tfaChain {
-		// A routine renewal has already produced a usable in-memory ticket.
-		// Cache lock contention must not fail the authenticated request; unlike
-		// the initial TFA password login below, the caller did not consume a
-		// one-time code to obtain this ticket.
+		// A routine renewal has already produced a usable in-memory ticket, so
+		// cache lock contention must not fail the authenticated request.
 		_ = t.save(ctx)
 	}
 	return nil
@@ -502,8 +500,8 @@ func (t *TicketProvider) save(ctx context.Context) error {
 				return &ticketCachePersistenceError{err: fmt.Errorf("ticket cache persistence failed: %w", err)}
 			}
 			// The cache is best-effort when its backend is unavailable. The
-			// bounded lock failure above is different: silently proceeding would
-			// hide a potentially long wait after a one-time TFA code was consumed.
+			// bounded lock failure above remains distinguishable to direct save
+			// callers; request-time login ignores it after installing a usable ticket.
 			return nil
 		}
 		return nil

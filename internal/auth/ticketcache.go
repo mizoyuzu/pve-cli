@@ -465,8 +465,9 @@ func (k *KeyringTicketCache) Reject(ticket string) {
 	_ = k.RejectContext(context.Background(), ticket)
 }
 
-// RejectContext records a marker for the exact ticket, returning a lock
-// acquisition failure so callers can warn without failing their main operation.
+// RejectContext records a marker for the exact ticket, returning lock
+// acquisition or marker-write failures so callers can warn without failing
+// their main operation.
 func (k *KeyringTicketCache) RejectContext(ctx context.Context, ticket string) error {
 	return k.rejectContext(ctx, ticket, keyring.Get, keyring.Set, keyring.Delete)
 }
@@ -502,7 +503,7 @@ func (k *KeyringTicketCache) rejectContext(
 	}
 	account := k.rejectionAccount(ticket)
 	if err := set(ticketRejectionService, account, "rejected"); err != nil {
-		return nil
+		return fmt.Errorf("write ticket rejection marker: %w", err)
 	}
 	value, err := get(k.Service, k.Key)
 	if errors.Is(err, keyring.ErrNotFound) || (err == nil && value == "") {

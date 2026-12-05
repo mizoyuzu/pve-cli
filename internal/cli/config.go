@@ -811,9 +811,6 @@ func newAuthLoginCmd(a *app) *cobra.Command {
 				}
 			}
 			fmt.Fprintf(os.Stdout, "saved profile %q and set it as the current context (%s)\n", profile, path)
-			if ticketVerification.TFA && !ticketCached && ticketCacheErr != nil {
-				return fmt.Errorf("ticket verification succeeded and the profile was saved, but the route-scoped TFA ticket was not persisted: %w", ticketCacheErr)
-			}
 			// One-time onboarding nudge: the command tree is deep, so shell
 			// completion is the fastest way to discover it. Stderr + TTY-gated
 			// so it never pollutes scripted/CI output.

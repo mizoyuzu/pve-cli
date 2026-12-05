@@ -566,6 +566,30 @@ func TestUpdateProfileHeadersRefusesSharedAnchorsAndMerges(t *testing.T) {
 			remove: true,
 		},
 		{
+			name: "aliased headers key",
+			contents: `header_key: &hk headers
+profiles:
+  home:
+    provider: pve
+    server: https://home.example:8006
+    *hk: {X-Route: original}
+`,
+			set:    true,
+			remove: true,
+		},
+		{
+			name: "aliased headers_server key",
+			contents: `server_key: &sk headers_server
+profiles:
+  home:
+    provider: pve
+    server: https://home.example:8006
+    *sk: https://home.example:8006
+`,
+			set:    true,
+			remove: true,
+		},
+		{
 			name: "profile-level merge",
 			contents: `defaults: &defaults
   headers:

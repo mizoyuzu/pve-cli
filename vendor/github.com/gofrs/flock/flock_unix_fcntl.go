@@ -82,7 +82,11 @@ const (
 	waitLock cmdType = unix.F_SETLKW
 	// Bound false-positive deadlock retries so persistent EDEADLK is returned.
 	maxFcntlDeadlockRetries = 10
+	// Bound descriptors retained until a local owner releases its fcntl lock.
+	maxDeferredCloseDescriptors = 16
 )
+
+var errDeferredCloseBudgetExceeded = errors.New("deferred lock descriptor budget exceeded")
 
 var (
 	mu           sync.Mutex
@@ -205,6 +209,10 @@ func (f *Flock) lockMissingPath(cmd cmdType, lt lockType, blocking bool) (bool, 
 		// preserves New's create-on-lock behavior without closing a descriptor
 		// behind another same-process lock owner.
 		if f.fh == nil {
+			if err := deferredCloseBudgetErrorLocked(f); err != nil {
+				mu.Unlock()
+				return false, err
+			}
 			if err := f.setFh(f.flag); err != nil {
 				mu.Unlock()
 				return false, err
@@ -247,7 +255,15 @@ func inodeKeyFromFileInfo(info os.FileInfo) (inodeKey, error) {
 }
 
 func (f *Flock) openAndVerify(identity inodeKey) error {
+	// Keep the budget check, open, verification, and possible deferral
+	// serialized so concurrent mismatched probes cannot exceed the global cap.
+	mu.Lock()
+	defer mu.Unlock()
+
 	if f.fh == nil {
+		if err := deferredCloseBudgetErrorLocked(f); err != nil {
+			return err
+		}
 		if err := f.setFh(f.flag); err != nil {
 			return err
 		}
@@ -261,12 +277,24 @@ func (f *Flock) openAndVerify(identity inodeKey) error {
 		return err
 	}
 	if openedIdentity != identity {
-		mu.Lock()
 		discardOrDeferFhLocked(f, openedIdentity)
-		mu.Unlock()
 		return &fs.PathError{Op: "open", Path: f.Path(), Err: errors.New("inode for file changed while opening lock")}
 	}
 	return nil
+}
+
+// deferredCloseBudgetErrorLocked reports backpressure before opening a new
+// descriptor. Closing an excess descriptor is unsafe because it can release a
+// different local owner's fcntl record lock. The caller holds mu.
+func deferredCloseBudgetErrorLocked(f *Flock) error {
+	deferred := 0
+	for _, lock := range locks {
+		deferred += len(lock.deferredClose)
+	}
+	if deferred < maxDeferredCloseDescriptors {
+		return nil
+	}
+	return &fs.PathError{Op: "lock", Path: f.Path(), Err: errDeferredCloseBudgetExceeded}
 }
 
 // discardOrDeferFhLocked closes a failed descriptor unless its inode is

@@ -161,6 +161,13 @@ func validateProfileHeaderEdit(root, profiles, profile *yaml.Node) error {
 		yamlMappingHasMergeKey(profile) {
 		return unsupportedProfileHeaderEditError()
 	}
+	for i := 0; i+1 < len(profile.Content); i += 2 {
+		key := profile.Content[i]
+		if key.Kind == yaml.AliasNode && key.Alias != nil && key.Alias.Kind == yaml.ScalarNode &&
+			(key.Alias.Value == "headers" || key.Alias.Value == "headers_server") {
+			return unsupportedProfileHeaderEditError()
+		}
+	}
 
 	// Every field the edit writes is checked, including its mapping key:
 	// headers (a mapping) and headers_server (a scalar). An anchor or alias on
